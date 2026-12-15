@@ -1,0 +1,29 @@
+; vim:ft=scheme
+(version 1)
+(deny default)
+
+(import (param "COMMON_SB"))
+(import (param "SERVER_SB"))
+
+;; The Python launcher prepares the model and starts the Metal engine.
+(allow process-fork)
+(allow process-exec
+  (literal (param "SPLASH_PYTHON"))
+  (literal (param "SPLASH_ENGINE")))
+(allow signal (target children))
+
+(allow sysctl-read
+  (sysctl-name "kern.osproductversion")
+  (sysctl-name "kern.osversion")
+  (sysctl-name "kern.memorystatus_vm_pressure_level")
+  (sysctl-name "vm.vm_page_filecache_min"))
+
+(allow file-read*
+  (subpath (param "DRAFT_DIR"))
+  (literal (param "MMPROJ"))
+  (literal "/private/etc/hosts"))
+(allow file-read* file-write* file-lock
+  (literal (param "SOCKET_LOCK")))
+
+;; Return EPERM when the launcher probes the port before it listens.
+(deny network-outbound)
