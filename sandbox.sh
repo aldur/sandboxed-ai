@@ -183,7 +183,7 @@ Commands:
   mlx-server    Start mlx_lm.server (sandboxed)
   mtplx         Start the MTPLX server (sandboxed); \`mtplx tune\` runs its
                 draft-depth calibration (sandboxed, no network)
-  pi            Start pi (pi-coding-agent) with the llama-cpp plugin (sandboxed)
+  pi            Start pi with local model discovery (sandboxed)
   llm           Run llm CLI (sandboxed)
 
 llama-server options:
@@ -259,8 +259,6 @@ Environment:
   MMPROJ             Projector spec (overridden by --mmproj)
   LLAMA_SERVER, LLAMA_BENCH, MLX_SERVER, MLX_VLM_SERVER, MTPLX, PI, LLM, CURL
                      Explicit binary paths (fallback: PATH lookup)
-  PI_LLAMA_DIR       Dir holding the pi llama-cpp plugin's index.ts
-                     (set by the Nix wrapper; required for the pi command)
   MTPLX_SESSION_BANK_MAX_BYTES, MTPLX_SESSION_BANK_PER_SESSION_BYTES,
   MTPLX_SESSION_BANK_MAX_ENTRIES
                      mtplx session-cache budgets (wrapper defaults:
@@ -538,7 +536,7 @@ paths_overlap() {
 # Consume leading -w/--workspace DIR and --port PORT (last wins); sets
 # WORKSPACE, PORT and ARGS (the remaining args, passed through to the
 # wrapped tool). --port retargets both the sandbox's network grant and
-# LLAMA_BASE_URL at a server started on a non-default port — hardcoding
+# PI_OPENAI_BASE_URL at a server started on a non-default port — hardcoding
 # 8080 would let the grant and the configured endpoint silently diverge.
 #
 # The workspace is the one path this script takes from the caller, and the
@@ -1342,15 +1340,8 @@ cmd_pi() {
   export HOME="$pi_home"
   export TMPDIR
 
-  # The llama-cpp plugin (huggingface/pi-llama) is loaded for the session
-  # via `pi -e <dir>/index.ts`. The Nix wrapper points PI_LLAMA_DIR at the
-  # pinned store copy; outside Nix, set it to a checkout of the repo. The
-  # plugin discovers the server from LLAMA_BASE_URL.
-  local plugin="${PI_LLAMA_DIR:-}/index.ts"
-  [[ -n "${PI_LLAMA_DIR:-}" && -f "$plugin" ]] ||
-    die "pi llama-cpp plugin not found — set PI_LLAMA_DIR to a dir containing index.ts"
-  export LLAMA_BASE_URL="http://127.0.0.1:$PORT/v1"
-  export LLAMA_API_KEY="${LLAMA_API_KEY:-dummy}"
+  export PI_OPENAI_BASE_URL="http://127.0.0.1:$PORT/v1"
+  export PI_OPENAI_API_KEY="${LLAMA_API_KEY:-dummy}"
 
   # pi probes tmux keyboard setup by spawning `tmux`; the sandbox denies the
   # exec and the spawn throws synchronously, crashing pi on startup. The
@@ -1359,7 +1350,7 @@ cmd_pi() {
   # Read-only store install behind a network-restricted sandbox: skip pi's
   # startup network ops (self-update / version check / tool fetch), which
   # can only fail here. Does not affect the plugin's model discovery, which
-  # talks to LLAMA_BASE_URL independently of this flag.
+  # talks to PI_OPENAI_BASE_URL independently of this flag.
   export PI_OFFLINE=1
 
   local pi_bin pkg_store
@@ -1370,8 +1361,7 @@ cmd_pi() {
 
   printf 'Starting sandboxed pi:\n'
   info "binary:" "$pi_bin"
-  info "plugin:" "$plugin"
-  info "server:" "$LLAMA_BASE_URL"
+  info "server:" "$PI_OPENAI_BASE_URL"
   info "workspace:" "$WORKSPACE"
   printf '\n'
 
@@ -1381,7 +1371,7 @@ cmd_pi() {
   cd "$WORKSPACE"
 
   local -a sbx_env
-  sandbox_env sbx_env HOME TMPDIR LLAMA_BASE_URL LLAMA_API_KEY PI_OFFLINE
+  sandbox_env sbx_env HOME TMPDIR PI_OPENAI_BASE_URL PI_OPENAI_API_KEY PI_OFFLINE
   exec "${sbx_env[@]}" "$SANDBOX_EXEC" \
     -D COMMON_SB="$PROFILES_DIR/common.sb" \
     -D CLIENT_SB="$PROFILES_DIR/client.sb" \
@@ -1392,14 +1382,13 @@ cmd_pi() {
     -D STDERR_PATH="$STDERR_PATH" \
     -D WORKSPACE="$WORKSPACE" \
     -D PI_DIR="$pi_home" \
-    -D PI_LLAMA_DIR="$PI_LLAMA_DIR" \
     -D TTY_DEV="$TTY_DEV" \
     -D TMPDIR="$TMPDIR" \
     -D NET_ADDR="localhost:$PORT" \
     -D TOOL_SB="$PROFILES_DIR/pi.sb" \
     -D LOG_DIR="$(canon "$STATE_DIR")/logs" \
     -f "$PROFILES_DIR/run.sb" \
-    "$pi_bin" -e "$plugin" "${ARGS[@]}"
+    "$pi_bin" "${ARGS[@]}"
 }
 
 cmd_llm() {

@@ -29,15 +29,15 @@ jobs:
           - package: llama-cpp
             nix-update-args: --version=stable --use-github-releases --version-regex 'v(.*)'
             verify: nix build .#llama-cpp -L
-          # mtplx is pinned to a PyPI release (pure-python wheel);
+          # mtplx is pinned to a PyPI source release;
           # nix-update resolves the latest version and hash from PyPI.
           # The build's pythonImportsCheck is the verification that the
-          # new wheel still imports against the flake's dependency set.
+          # new package still imports against the flake's dependency set.
           - package: mtplx
             nix-update-args: --version=stable
             verify: nix build .#mtplx -L
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -47,7 +47,7 @@ jobs:
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           xcrun -sdk macosx metal --version
 
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           diagnostic-endpoint: ""
 
@@ -76,7 +76,7 @@ jobs:
 
       - name: Upload the patch
         if: steps.diff.outputs.changed == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: patch-${{ matrix.package }}
           path: update.patch
@@ -98,14 +98,14 @@ jobs:
       matrix:
         package: [llama-cpp, mtplx]
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download the patch
         id: patch
         continue-on-error: true # no artifact means no update for this package
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: patch-${{ matrix.package }}
 
@@ -117,7 +117,7 @@ jobs:
 
       - name: Open pull request
         if: steps.patch.outcome == 'success'
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           branch: automated/update-${{ matrix.package }}
           title: "flake: bump ${{ matrix.package }}"

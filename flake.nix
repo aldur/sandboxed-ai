@@ -34,21 +34,21 @@
           (
             finalAttrs: old: {
               # Track upstream releases independently of nixpkgs.
-              version = "1.0.0";
+              version = "1.1.1";
               # nixpkgs backports target its own source version.
               patches = [ ];
               src = pkgs.fetchFromGitHub {
                 owner = "ggml-org";
                 repo = "llama.cpp";
                 tag = "v${finalAttrs.version}";
-                hash = "sha256-EFGBRcT9e3sav7UZl7ELuMFZI0sA1A3VUUjiHUFn4x0=";
+                hash = "sha256-ERuZOTZtLuMDDRqMhdE+aR57bFqwZ3S7u1k1RByjzww=";
                 leaveDotGit = true;
                 postFetch = ''
                   git -C "$out" rev-parse --short HEAD > $out/COMMIT
                   find "$out" -name .git -print0 | xargs -0 rm -rf
                 '';
               };
-              npmDepsHash = "sha256-0OJIueUN5oD/V2NtVcXTiRW59u2tJIG3OxW8aJ8JDBY=";
+              npmDepsHash = "sha256-ogXf1Ay3TnCLbkMcXVHdZhxL3PzJdlMT+RyXpcy/Qrw=";
               cmakeFlags =
                 builtins.filter (f: builtins.match "-D(GGML_NATIVE|BUILD_SHARED_LIBS).*" f == null) (
                   old.cmakeFlags or [ ]
@@ -174,32 +174,19 @@
         })
       );
 
-      # MTPLX (github.com/youssofal/MTPLX): MLX server that decodes with
-      # the model's own MTP heads. Pure-python PyPI release, built in the
-      # Metal-enabled python set so it shares the same mlx (and the
-      # unix-socket-patched mlx-lm) as the mlx servers. Built from the
-      # sdist, not the wheel: nix-update (see update-pinned-packages.yml)
-      # resolves new versions from fetchPypi's mirror://pypi URL, which
-      # only the sdist form produces.
-      # Exported under packages for nix-update and the e2e suite's
-      # flake_bin, like llama-cpp — never for a shell PATH: it reaches a
-      # user only through the sandboxed-ai wrapper (`sandboxed-ai mtplx`).
+      # Build MTPLX from source. Its native engine reads the MLX array
+      # layout directly and requires the exact MLX version used at runtime.
       mtplx = mlxPython.pkgs.toPythonApplication (
         mlxPython.pkgs.buildPythonPackage rec {
           pname = "mtplx";
-          version = "2.12.3";
+          version = "3.1.0";
           pyproject = true;
           src = pkgs.fetchPypi {
             inherit pname version;
-            hash = "sha256-cKEPRYWzfmL2s35ipVC40/uXJPQhHgvYiIyH50KVYw8=";
+            hash = "sha256-kXYScTC71w9VWuLnOGIJlwyaepwZZs/bUAbGVMJFeVE=";
           };
           # Serve on a UNIX domain socket when --host ends in .sock,
           # mirroring llama-server's convention (see sandbox.sh --host).
-          # The props patch adds a llama.cpp-compatible /props endpoint
-          # and meta.n_ctx in /v1/models. The pi llama-cpp plugin needs
-          # /props for model discovery, and reads only meta.n_ctx at
-          # registration; without it, the plugin assumes an 8192 window
-          # until an async /props fetch.
           # The socket-urls patch fixes the startup display for socket
           # binds. It prints clean URLs and the socket path, not
           # http://<path>:<port>.
@@ -208,10 +195,16 @@
           # lines, not one line per minute.
           patches = [
             ./patches/mtplx-unix-socket.patch
-            ./patches/mtplx-props.patch
             ./patches/mtplx-socket-urls.patch
             ./patches/mtplx-silence-backoff.patch
           ];
+          nativeBuildInputs = [
+            pkgs.cmake
+            pkgs.zsh
+          ];
+          dontUseCmakeConfigure = true;
+          env.MTPLX_REQUIRE_NATIVE = "1";
+          preBuild = "patchShebangs native/build.sh";
           build-system = with mlxPython.pkgs; [
             setuptools
             wheel
@@ -238,7 +231,17 @@
             # makePythonPath below would drop it. Name the python module
             # explicitly.
             mlxPython.pkgs.mlx-lm
-            nanobind
+            # The native engine must use the nanobind version of the MLX wheel.
+            (buildPythonPackage rec {
+              pname = "nanobind";
+              version = "2.15.0";
+              format = "wheel";
+              src = pkgs.fetchPypi {
+                inherit pname version format;
+                python = "py3";
+                hash = "sha256-kdrpMFxiQs9jqxGlxBWU4jTnoi/Z/MLFxLqAckq8F4c=";
+              };
+            })
             numpy
             pillow
             pydantic
@@ -277,25 +280,28 @@
             install -Dm444 -t "$out/share/vllm-metal" \
               "$HOME/.cache/vllm-metal/"_paged_ops-*
           '';
-          # Upstream's tests need Metal, which the nix build sandbox does
-          # not have (the same reason nixpkgs builds mlx GPU-less), so no
-          # check phase; at least prove the package imports against this
-          # dependency set.
-          pythonImportsCheck = [ "mtplx" ];
+          # Only the macOS end-to-end test has access to Metal.
+          pythonImportsCheck = [
+            "mtplx"
+            "mtplx._engine"
+          ];
         }
       );
 
-      # `pi` bundled with the pinned huggingface/pi-llama llama.cpp plugin
-      # (auto-loaded via `pi -e <store>/index.ts` — no `pi install`, no
-      # network) and telemetry off. Packaged in aldur/dotfiles; through the
-      # input follows it builds against this flake's nixpkgs, so the agent
-      # version matches the `pkgs.pi-coding-agent` used elsewhere here.
-      # Unsandboxed; for the seatbelt-wrapped variant use `sandboxed-ai pi`.
-      # The plugin finds your server via LLAMA_BASE_URL (default
-      # http://localhost:8080/v1). Its pin is bumped by the dotfiles CI and
-      # lands here with flake.lock updates of the `dotfiles` input.
       pi = dotfiles.packages.${system}.pi;
-      pi-llama = pi.plugins.pi-llama;
+      discovery = pkgs.callPackage "${dotfiles}/packages/pi/plugins/pi-openai-discovery" {
+        inherit (pi) modelsCatalog;
+      };
+      # Remove this backport when dotfiles includes 11eb0463.
+      localDiscovery = discovery.overrideAttrs (old: {
+        buildCommand = old.buildCommand + ''
+          substituteInPlace "$out/index.ts" \
+            --replace-quiet 'positive(entry.context_length,' 'positive(entry.meta?.n_ctx, entry.context_length,'
+        '';
+      });
+      pi-local = pkgs.writeShellScriptBin "pi" ''
+        exec ${pkgs.pi-coding-agent}/bin/pi -e ${localDiscovery}/index.ts "$@"
+      '';
 
       # Self-contained launcher exposed as `sandboxed-ai` on PATH. Bundles
       # sandbox.sh together with the seatbelt profiles (*.sb) and the runtime it
@@ -336,7 +342,6 @@
             install -Dm444 -t $libexec/profiles profiles/*.sb
             makeWrapper $libexec/sandbox.sh $out/bin/sandboxed-ai \
               --set SANDBOXED_AI_PROG sandboxed-ai \
-              --set PI_LLAMA_DIR ${pi-llama} \
               --prefix PATH : ${
                 pkgs.lib.makeBinPath (
                   [
@@ -347,7 +352,7 @@
                     pkgs.gnugrep
                     pkgs.gnused
                     llm
-                    pkgs.pi-coding-agent
+                    pi-local
                   ]
                   ++ engines
                 )
@@ -376,15 +381,9 @@
           mlx-vlm
           mtplx
           pi
-          pi-llama
+          pi-local
           sandboxed-ai
           ;
-        # The e2e suite runs the working-tree sandbox.sh, whose pi command
-        # loads only pi-llama itself.  Expose the same unbundled executable
-        # used by the installed wrapper; the `pi` output above carries the
-        # dotfiles plugin set and can fail independently when one of those
-        # unrelated plugins detects an incompatible upstream change.
-        pi-coding-agent = pkgs.pi-coding-agent;
         default = sandboxed-ai;
       };
 

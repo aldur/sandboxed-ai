@@ -296,7 +296,6 @@ def t_shell(sandbox):
             "-D", "STDERR_PATH=/dev/null",
             "-D", "WORKSPACE=%s" % ws,
             "-D", "PI_DIR=%s/pi" % state,
-            "-D", "PI_LLAMA_DIR=%s/pi" % state,
             "-D", "TMPDIR=%s/tmp/pi" % state,
             "-D", "TTY_DEV=/dev/null",
             "-D", "NET_ADDR=localhost:%d" % PORT,

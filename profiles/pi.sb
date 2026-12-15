@@ -18,12 +18,6 @@
   (subpath (param "PI_DIR"))
   (subpath (param "TMPDIR")))
 
-;; ── llama-cpp provider extension (read-only, from store) ─
-;; Covered by common.sb's PKG_STORE rule, but the explicit path makes the
-;; dependency obvious and survives a narrower PKG_STORE.
-(allow file-read*
-  (subpath (param "PI_LLAMA_DIR")))
-
 ;; ── Workspace: full read + write ─────────────────────────
 (allow file-read* file-write*
   (subpath (param "WORKSPACE")))

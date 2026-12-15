@@ -93,14 +93,12 @@ more timing noise.
 ### `pi`
 
 ```bash
-# Install pi or use `nix develop`
-brew install pi-coding-agent
-pi install npm:pi-llama-cpp
-
-# Run it in the sandbox
-# Use `-w` to specify a workspace directory
-./sandbox.sh pi
+nix develop
+sandboxed-ai pi
 ```
+
+The launcher uses Pi with `pi-openai-discovery`. It reads the local model list
+and context size from `/v1/models`. Use `-w` to select a workspace.
 
 The sandbox prevents `pi` from reaching the internet and constrains writes
 to the workspace (the current directory by default). See [this blog post][0]
@@ -160,7 +158,7 @@ Commands:
   mlx-server    Start mlx_lm.server (sandboxed)
   mtplx         Start the MTPLX server (sandboxed); `mtplx tune` runs its
                 draft-depth calibration (sandboxed, no network)
-  pi            Start pi (pi-coding-agent) with the llama-cpp plugin (sandboxed)
+  pi            Start pi with local model discovery (sandboxed)
   llm           Run llm CLI (sandboxed)
 
 llama-server options:
@@ -236,8 +234,6 @@ Environment:
   MMPROJ             Projector spec (overridden by --mmproj)
   LLAMA_SERVER, LLAMA_BENCH, MLX_SERVER, MLX_VLM_SERVER, MTPLX, PI, LLM, CURL
                      Explicit binary paths (fallback: PATH lookup)
-  PI_LLAMA_DIR       Dir holding the pi llama-cpp plugin's index.ts
-                     (set by the Nix wrapper; required for the pi command)
   NIX_SSL_CERT_FILE  CA bundle granted read-only to the mlx sandbox
   LLAMA_API_KEY, OPENAI_API_KEY
                      Client API keys; local servers accept the "dummy" default

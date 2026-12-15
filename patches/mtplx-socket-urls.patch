@@ -33,7 +33,7 @@
      label = f"{display}:{int(port)}"
 --- a/mtplx/commands/public.py
 +++ b/mtplx/commands/public.py
-@@ -152,6 +152,7 @@
+@@ -169,6 +169,7 @@
  from mtplx.server_urls import (
      bind_label,
      connect_host_for_bind,
@@ -41,7 +41,7 @@
      is_wildcard_bind,
      local_url_for_bind,
      network_url_for_bind,
-@@ -9010,4 +9011,8 @@
+@@ -11473,4 +11474,8 @@
  def _port_is_busy(host: str, port: int) -> bool:
 +    # Socket paths are not DNS names. The launcher checks for a live
 +    # socket before starting us; there is no TCP port to probe here.
@@ -52,7 +52,7 @@
              (_connect_host_for_bind(host), int(port)), timeout=0.2
 --- a/mtplx/server/openai.py
 +++ b/mtplx/server/openai.py
-@@ -196,6 +196,7 @@
+@@ -280,6 +280,7 @@
  )
  from mtplx.server_urls import (
      bind_label,
@@ -60,7 +60,7 @@
      is_wildcard_bind,
      local_url_for_bind,
      network_url_for_bind,
-@@ -36804,6 +36805,15 @@
+@@ -66795,6 +66796,15 @@
      else:
          _startup_line("Chat UI: " + chat_url)
          _startup_line("OpenAI API Base URL: " + _startup_openai_base_url(args))
@@ -73,6 +73,6 @@
 +            + str(args.host)
 +            + " (dial with curl --unix-socket or a socket-capable client)"
 +        )
-     _startup_line("Model: " + str(args.model_id))
-     _startup_line(
-         "Reasoning history: "
+     if _has_chat_model(state):
+         _startup_line("Model: " + str(args.model_id))
+         _startup_line(

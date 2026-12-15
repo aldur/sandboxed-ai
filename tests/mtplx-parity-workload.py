@@ -2,7 +2,7 @@
 """Run one fixed workload against a running mtplx server.
 
 Save every capability-shaped observable to OUTDIR:
-  health.json, props.json, metrics.json,
+  health.json, models.json, metrics.json,
   chat-short.json, chat-long-1.json, chat-long-2.json
 Usage: mtplx-workload.py PORT OUTDIR
 """
@@ -36,7 +36,7 @@ def chat(msgs, out, timeout=900):
 
 
 get("/health", "health.json")
-get("/props", "props.json")
+get("/v1/models", "models.json")
 chat([{"role": "user", "content": "Say OK."}], "chat-short.json")
 
 filler = "The quick brown fox jumps over the lazy dog. " * 800

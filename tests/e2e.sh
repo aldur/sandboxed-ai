@@ -126,15 +126,8 @@ MLX_SERVER="$(flake_bin mlx-lm mlx_lm.server MLX_SERVER)"
 MLX_VLM_SERVER="$(flake_bin mlx-vlm mlx_vlm.server MLX_VLM_SERVER)"
 MTPLX="$(flake_bin mtplx mtplx MTPLX)"
 LLM="$(flake_bin llm llm LLM)"
-# Match the raw executable in sandboxed-ai's PATH. cmd_pi loads the pinned
-# pi-llama plugin explicitly; the separate `pi` flake output is a dotfiles
-# bundle with additional plugins that are outside this suite's scope.
-PI="$(flake_bin pi-coding-agent pi PI)"
+PI="$(flake_bin pi-local pi PI)"
 export LLAMA_SERVER LLAMA_BENCH MLX_SERVER MLX_VLM_SERVER MTPLX LLM PI
-if [[ -z "${PI_LLAMA_DIR:-}" ]] && command -v nix >/dev/null; then
-  PI_LLAMA_DIR="$(nix build --no-link --print-out-paths "$ROOT#pi-llama" 2>/dev/null)" || PI_LLAMA_DIR=""
-  export PI_LLAMA_DIR
-fi
 
 # ── Direct-profile probes ─────────────────────────────────
 # The per-user darwin dirs and profile params, mirroring sandbox.sh.
@@ -161,7 +154,6 @@ pi_sh() {
     -D STDERR_PATH=/dev/null \
     -D WORKSPACE="${PROBE_WORKSPACE:-$SCRATCH/ws}" \
     -D PI_DIR="$STATE_DIR/pi" \
-    -D PI_LLAMA_DIR="$STATE_DIR/pi" \
     -D TMPDIR="$STATE_DIR/tmp/pi" \
     -D TTY_DEV="${PROBE_TTY:-/dev/null}" \
     -D NET_ADDR="localhost:$PORT" \
@@ -422,9 +414,7 @@ else
 fi
 
 # ── pi against the running server ─────────────────────────
-# PI_LLAMA_DIR comes from the caller or from the flake (the devshell does
-# not export it; the nix-built wrapper bakes it in).
-if [[ -n "${PI_LLAMA_DIR:-}" && -n "$PI" ]]; then
+if [[ -n "$PI" ]]; then
   mkdir -p "$SCRATCH/ws"
   # Captured through a pipe, not a file redirect: a sandboxed tool inherits
   # these fds, and the profile has no reason to grant whatever directory the
@@ -438,14 +428,14 @@ if [[ -n "${PI_LLAMA_DIR:-}" && -n "$PI" ]]; then
     fail "pi answers through its sandbox" "$WORK/pi.out"
   fi
 else
-  skip "pi answers through its sandbox" "pi or PI_LLAMA_DIR unavailable"
+  skip "pi answers through its sandbox" "pi unavailable"
 fi
 
 # ── pi's interactive TUI (raw mode, on a real pty) ────────
 # `pi -p` never enters raw mode, so it would not notice a missing terminal
 # or input grant. Wait for a rendered screen, then check that typed text
 # appears in the editor. The launcher banner does not mean the TUI is ready.
-if [[ -n "$PY" && -n "${PI_LLAMA_DIR:-}" && -n "$PI" ]]; then
+if [[ -n "$PY" && -n "$PI" ]]; then
   mkdir -p "$SCRATCH/tui"
   if "$PY" - "$SANDBOX" "$SCRATCH/tui" >"$WORK/tui.log" 2>&1 <<'PYEOF'; then
 import errno, os, pty, re, select, signal, sys, termios, time
@@ -502,7 +492,7 @@ PYEOF
     fail "pi renders its TUI and takes input on a pty" "$WORK/tui.log"
   fi
 else
-  skip "pi renders its TUI and takes input on a pty" "pi, PI_LLAMA_DIR or python3 unavailable"
+  skip "pi renders its TUI and takes input on a pty" "pi or python3 unavailable"
 fi
 
 # ── Sandbox denial probes (pi.sb, server still up) ────────
@@ -756,6 +746,18 @@ if [[ -n "$MTPLX" ]]; then
   if wait_http "http://127.0.0.1:$PORT/health" 300; then
     ok "mtplx (capability run) becomes healthy"
 
+    if curl -fsS --max-time 5 "http://127.0.0.1:$PORT/health" |
+      python3 -c '
+import json, sys
+health = json.load(sys.stdin)
+if health.get("native_engine_active") is not True:
+    sys.exit(health.get("native_engine_reason") or "Native engine inactive")
+'; then
+      ok "mtplx capability: native engine is active"
+    else
+      fail "mtplx capability: native engine is active" "$WORK/mtplx-cap.log"
+    fi
+
     # Session-bank auto sizing needs the sandboxed `sysctl -n hw.memsize`
     # to work (exec grant + the "sysctl." meta tree in mtplx.sb).
     if grep -q 'auto sizing unavailable' "$WORK/mtplx-cap.log"; then
@@ -773,12 +775,10 @@ if [[ -n "$MTPLX" ]]; then
       ok "mtplx capability: prebuilt vllm-metal ops load in the sandbox"
     fi
 
-    # /props is the contract the pi llama-cpp plugin discovers models
-    # through (the flake's mtplx-props.patch adds it).
-    if curl -s --max-time 5 "http://127.0.0.1:$PORT/props" | grep -q '"n_ctx"'; then
-      ok "mtplx capability: /props reports the context window"
+    if curl -fsS --max-time 5 "http://127.0.0.1:$PORT/v1/models" | grep -Eq '"context_length":[[:space:]]*[1-9]'; then
+      ok "mtplx capability: /v1/models reports the context window"
     else
-      fail "mtplx capability: /props reports the context window"
+      fail "mtplx capability: /v1/models reports the context window"
     fi
 
     if chat_ok "http://127.0.0.1:$PORT/v1/chat/completions" "$WORK/mtplx-cap-chat.json"; then
