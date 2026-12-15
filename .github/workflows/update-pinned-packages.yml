@@ -1,11 +1,6 @@
 name: Update pinned packages
 
-# Dependabot's nix ecosystem only tracks flake.lock inputs, so it can't bump
-# packages pinned by tag or rev inside flake.nix. nix-update does: it updates
-# the version, the pinned tag/rev, the source hash, and any dependent hashes
-# (e.g. llama.cpp's npmDepsHash). Each package is bumped and verified in its
-# own matrix leg, then opened as its own PR, so one broken update doesn't
-# block the others.
+# Dependabot tracks flake inputs. Use nix-update for the llama.cpp release and npm hashes.
 on:
   schedule:
     - cron: "0 6 * * 1" # Mondays 06:00 UTC, alongside the Dependabot run
@@ -18,31 +13,14 @@ jobs:
     runs-on: macos-15
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # llama.cpp is pinned to an upstream release tag (v<version>).
-          # Upstream marks its b<build> tags as prereleases, so read the
-          # prerelease flag from the releases API: the ATOM feed lists only
-          # the newest builds and soon drops the last stable release.
-          - package: llama-cpp
-            nix-update-args: --version=stable --use-github-releases --version-regex 'v(.*)'
-            verify: nix build .#llama-cpp -L
-          # mtplx is pinned to a PyPI source release;
-          # nix-update resolves the latest version and hash from PyPI.
-          # The build's pythonImportsCheck is the verification that the
-          # new package still imports against the flake's dependency set.
-          - package: mtplx
-            nix-update-args: --version=stable
-            verify: nix build .#mtplx -L
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Ensure the Metal toolchain is available
-        if: matrix.package == 'llama-cpp'
         run: |
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           xcrun -sdk macosx metal --version
@@ -51,7 +29,7 @@ jobs:
         with:
           diagnostic-endpoint: ""
 
-      - name: Bump ${{ matrix.package }} with nix-update
+      - name: Bump llama-cpp with nix-update
         env:
           # The releases API rate-limits unauthenticated requests.
           GITHUB_TOKEN: ${{ github.token }}
@@ -60,11 +38,11 @@ jobs:
         run: |
           nix run --inputs-from . nixpkgs#nix-update -- \
             --flake \
-            ${{ matrix.nix-update-args }} \
-            ${{ matrix.package }}
+            --version=stable --use-github-releases --version-regex 'v(.*)' \
+            llama-cpp
 
       - name: Verify it builds
-        run: ${{ matrix.verify }}
+        run: nix build .#llama-cpp -L
 
       - name: Capture changes
         id: diff
@@ -78,52 +56,40 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: patch-${{ matrix.package }}
+          name: patch-llama-cpp
           path: update.patch
 
-  # Only this job holds the write token, and only to open the PR. It runs on a
-  # cheap Linux runner: applying a text patch needs no Nix or macOS. It runs
-  # even if another matrix leg's build failed (!cancelled()), so one broken
-  # package doesn't block the others' PRs; a leg whose build produced no patch
-  # is skipped via the missing artifact.
+  # Only this job can write to the repository.
   pull-request:
     needs: build
-    if: ${{ !cancelled() }}
+    if: needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [llama-cpp, mtplx]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download the patch
-        id: patch
-        continue-on-error: true # no artifact means no update for this package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: patch-${{ matrix.package }}
+          name: patch-llama-cpp
 
       - name: Apply the update
-        if: steps.patch.outcome == 'success'
         run: |
           git apply update.patch
           rm update.patch
 
       - name: Open pull request
-        if: steps.patch.outcome == 'success'
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
-          branch: automated/update-${{ matrix.package }}
-          title: "flake: bump ${{ matrix.package }}"
-          commit-message: "flake: bump ${{ matrix.package }}"
+          branch: automated/update-llama-cpp
+          title: "flake: bump llama-cpp"
+          commit-message: "flake: bump llama-cpp"
           body: |
-            Automated `${{ matrix.package }}` bump via `nix-update`.
+            Automated `llama-cpp` bump via `nix-update`.
 
             Updates the pinned version/rev and source hashes in `flake.nix`,
             verified to build on the runner before opening this PR.

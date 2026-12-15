@@ -10,8 +10,6 @@
 # in the regular models directory; override with:
 #   TEST_GGUF_MODEL (default bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M)
 #   TEST_MLX_MODEL  (default mlx-community/SmolLM-135M-Instruct-4bit)
-#   TEST_MTPLX_MODEL (no default: the MTPLX catalog has no tiny model, so
-#                     the mtplx test is opt-in and skips when unset)
 #
 # Generation asserts on transport (HTTP 200, a completion comes back), not
 # on model output: the 135M test models are too small to follow
@@ -31,7 +29,7 @@ TEST_GGUF_MODEL="${TEST_GGUF_MODEL:-bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M}
 TEST_MLX_MODEL="${TEST_MLX_MODEL:-mlx-community/SmolLM-135M-Instruct-4bit}"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/sandboxed-ai-e2e.XXXXXX")"
-# Sockets and the pi workspace live under the real home: seatbelt matches
+# Socket paths must be under the real home: seatbelt matches
 # resolved paths and /tmp is a symlink into /private/tmp, which the
 # profiles' verbatim path params would not match.
 SCRATCH="$HOME/.sandboxed-ai-e2e.$$"
@@ -51,7 +49,6 @@ skip() { printf 'skip - %s (%s)\n' "$1" "$2"; SKIP=$((SKIP + 1)); }
 # tracked PID is ever killed — never pkill by name, the machine may run
 # real servers.
 SERVER_PID=""
-MTPLX_SOCKET_STATE=""
 start_server() { # $1 log-name, rest: sandbox.sh args
   # Stop the tracked server first. A second server on the same port dies
   # at bind, while wait_http keeps getting 200s from the orphaned first.
@@ -70,7 +67,6 @@ stop_server() {
 cleanup() {
   stop_server
   rm -rf "$WORK" "$SCRATCH"
-  [[ -z "$MTPLX_SOCKET_STATE" ]] || rm -rf "$MTPLX_SOCKET_STATE"
 }
 trap cleanup EXIT
 
@@ -124,10 +120,7 @@ LLAMA_SERVER="$(flake_bin llama-cpp llama-server LLAMA_SERVER)"
 LLAMA_BENCH="$(flake_bin llama-cpp llama-bench LLAMA_BENCH)"
 MLX_SERVER="$(flake_bin mlx-lm mlx_lm.server MLX_SERVER)"
 MLX_VLM_SERVER="$(flake_bin mlx-vlm mlx_vlm.server MLX_VLM_SERVER)"
-MTPLX="$(flake_bin mtplx mtplx MTPLX)"
-LLM="$(flake_bin llm llm LLM)"
-PI="$(flake_bin pi-local pi PI)"
-export LLAMA_SERVER LLAMA_BENCH MLX_SERVER MLX_VLM_SERVER MTPLX LLM PI
+export LLAMA_SERVER LLAMA_BENCH MLX_SERVER MLX_VLM_SERVER
 
 # ── Direct-profile probes ─────────────────────────────────
 # The per-user darwin dirs and profile params, mirroring sandbox.sh.
@@ -140,27 +133,35 @@ PKG_STORE="${TEST_PKG_STORE:-/nix}"
 PY="$(realpath "$(command -v python3)" 2>/dev/null || true)"
 [[ "$PY" == "$PKG_STORE"/* ]] || PY=""
 
-# Run /bin/sh -c "$1" under pi.sb (the one profile that permits a shell),
-# with the workspace at $SCRATCH/ws. Grants mirror cmd_pi.
-pi_sh() {
-  mkdir -p "$SCRATCH/ws" "$STATE_DIR/pi" "$STATE_DIR/tmp/pi"
+# Run Python with the same grants as the MLX server.
+mlx_probe() (
+  mkdir -p "$STATE_DIR/cache/mlx-server" "$STATE_DIR/tmp/mlx-server"
+  cd "$STATE_DIR/cache/mlx-server" || exit 1
   sandbox-exec \
     -D COMMON_SB="$ROOT/profiles/common.sb" \
-    -D CLIENT_SB="$ROOT/profiles/client.sb" \
+    -D SERVER_SB="$ROOT/profiles/server.sb" \
+    -D NET_SB="$ROOT/profiles/net-tcp.sb" \
+    -D NET_TARGET="*:$PORT" \
     -D PKG_STORE="$PKG_STORE" \
     -D HOME_DIR="$HOME" \
     -D HOME_PARENT="$(dirname "$HOME")" \
     -D STDOUT_PATH=/dev/null \
     -D STDERR_PATH=/dev/null \
-    -D WORKSPACE="${PROBE_WORKSPACE:-$SCRATCH/ws}" \
-    -D PI_DIR="$STATE_DIR/pi" \
-    -D TMPDIR="$STATE_DIR/tmp/pi" \
-    -D TTY_DEV="${PROBE_TTY:-/dev/null}" \
-    -D NET_ADDR="localhost:$PORT" \
-    -D TOOL_SB="$ROOT/profiles/pi.sb" \
+    -D DARWIN_USER_TEMP_DIR="$DARWIN_TMP" \
+    -D DARWIN_METAL_CACHE="$DARWIN_CACHE/com.apple.metal" \
+    -D DARWIN_METALFE_CACHE="$DARWIN_CACHE/com.apple.metalfe" \
+    -D CA_FILE=/dev/null \
+    -D MLX_SERVER="$PY" \
+    -D MLX_INTERP=/dev/null \
+    -D MLX_WRAPPED=/dev/null \
+    -D MLX_WRAPPED_INTERP=/dev/null \
+    -D MODEL_DIR="$STATE_DIR/models" \
+    -D CACHE_DIR="${PROBE_CACHE:-$STATE_DIR/cache/mlx-server}" \
+    -D TMPDIR="$STATE_DIR/tmp/mlx-server" \
+    -D TOOL_SB="$ROOT/profiles/mlx-server.sb" \
     -D LOG_DIR="$(realpath "$STATE_DIR")/logs" \
-    -f "$ROOT/profiles/run.sb" /bin/sh -c "$1" 2>/dev/null
-}
+    -f "$ROOT/profiles/run.sb" "$PY" -I "$@"
+)
 
 # ── Preflight ─────────────────────────────────────────────
 [[ -x "$SANDBOX" ]] || { echo "error: $SANDBOX not executable" >&2; exit 1; }
@@ -217,18 +218,24 @@ else
   skip "llama-bench JSON" "python or llama-bench unavailable"
 fi
 
-# The log files exist before pi runs. Even a client permitted to spawn
-# shells must not read, truncate, append to, or remove earlier output.
-if [[ -f "$WORK/bench.log" ]]; then
+# The final log deny must override a cache grant on the parent directory.
+if [[ -n "$PY" && -f "$WORK/bench.log" ]]; then
   logged_run="$(sed -n 's/^  Logs  *//p' "$WORK/bench.log" | head -1)"
   saved_log="$logged_run/stdout.log"
   if [[ -n "$logged_run" && -f "$saved_log" ]]; then
-    # Deliberately grant the ancestor as a workspace in this direct-profile
-    # probe, bypassing the launcher's overlap check to test the final deny.
-    if PROBE_WORKSPACE="$STATE_DIR" pi_sh "cat '$saved_log' || : > '$saved_log' || : >> '$saved_log' || rm '$saved_log'"; then
-      fail "probe: saved logs remain protected even with an ancestor grant"
-    else
+    if PROBE_CACHE="$STATE_DIR" mlx_probe - "$saved_log" <<'PYEOF'
+import os, sys
+for flags in (os.O_RDONLY, os.O_WRONLY, os.O_WRONLY | os.O_APPEND):
+    try:
+        os.close(os.open(sys.argv[1], flags))
+    except PermissionError:
+        continue
+    sys.exit(1)
+PYEOF
+    then
       ok "probe: saved logs remain protected even with an ancestor grant"
+    else
+      fail "probe: saved logs remain protected even with an ancestor grant"
     fi
   fi
 fi
@@ -374,10 +381,6 @@ else
   skip "mlx_vlm.server answers about an image" "mlx_vlm.server not available"
 fi
 
-# Restore the text server the later client tests talk to.
-start_server llama-tcp llama-server --model "$TEST_GGUF_MODEL"
-wait_http "http://127.0.0.1:$PORT/health" 180 || true
-
 # ── Cold Metal cache (shader compilation) ─────────────────
 # With a warm cache llama.cpp loads a precompiled Metal library and never
 # reaches MTLCompilerService, so a missing XPC grant stays invisible until
@@ -396,203 +399,9 @@ if [[ "${SANDBOXED_AI_TEST_COLD_METAL:-}" == 1 ]]; then
     fail "llama-server compiles shaders from a cold Metal cache (on the GPU)" "$WORK/llama-cold.log"
   fi
   stop_server
-  start_server llama-tcp llama-server --model "$TEST_GGUF_MODEL"
-  wait_http "http://127.0.0.1:$PORT/health" 180 || true
 else
   skip "llama-server compiles shaders from a cold Metal cache" "set SANDBOXED_AI_TEST_COLD_METAL=1 (clears the user's Metal cache)"
 fi
-
-# ── llm client against the running server ─────────────────
-if [[ -n "$LLM" ]]; then
-  if "$SANDBOX" llm 'Say OK' 2>&1 | tee "$WORK/llm.out" >/dev/null && [[ -s "$WORK/llm.out" ]]; then
-    ok "llm answers through its sandbox"
-  else
-    fail "llm answers through its sandbox" "$WORK/llm.out"
-  fi
-else
-  skip "llm answers through its sandbox" "llm not on PATH"
-fi
-
-# ── pi against the running server ─────────────────────────
-if [[ -n "$PI" ]]; then
-  mkdir -p "$SCRATCH/ws"
-  # Captured through a pipe, not a file redirect: a sandboxed tool inherits
-  # these fds, and the profile has no reason to grant whatever directory the
-  # caller happens to redirect into ($TMPDIR under `nix develop` is
-  # /tmp/nix-shell.*). Node aborts at startup when it cannot reach its
-  # stdout, so this is not a hypothetical.
-  if "$SANDBOX" pi -w "$SCRATCH/ws" -p 'Say OK' 2>&1 | tee "$WORK/pi.out" >/dev/null &&
-    [[ -s "$WORK/pi.out" ]]; then
-    ok "pi answers through its sandbox"
-  else
-    fail "pi answers through its sandbox" "$WORK/pi.out"
-  fi
-else
-  skip "pi answers through its sandbox" "pi unavailable"
-fi
-
-# ── pi's interactive TUI (raw mode, on a real pty) ────────
-# `pi -p` never enters raw mode, so it would not notice a missing terminal
-# or input grant. Wait for a rendered screen, then check that typed text
-# appears in the editor. The launcher banner does not mean the TUI is ready.
-if [[ -n "$PY" && -n "$PI" ]]; then
-  mkdir -p "$SCRATCH/tui"
-  if "$PY" - "$SANDBOX" "$SCRATCH/tui" >"$WORK/tui.log" 2>&1 <<'PYEOF'; then
-import errno, os, pty, re, select, signal, sys, termios, time
-sandbox, ws = sys.argv[1], sys.argv[2]
-pid, fd = pty.fork()
-if pid == 0:
-    termios.tcsetwinsize(0, (24, 80))
-    os.environ["TERM"] = "xterm-256color"
-    os.execv(sandbox, [sandbox, "pi", "-w", ws])
-out, deadline = b"", time.monotonic() + 30
-marker, sent_at = b"sandboxed-ai-tui", None
-ansi, rawmode, rendered, input_seen = 0, False, False, False
-try:
-    while time.monotonic() < deadline:
-        r, _, _ = select.select([fd], [], [], min(1, max(0, deadline - time.monotonic())))
-        if not r:
-            continue
-        try:
-            chunk = os.read(fd, 65536)
-        except OSError as error:
-            if error.errno == errno.EIO:
-                break
-            raise
-        if not chunk:
-            break
-        out += chunk
-        ansi = len(re.findall(rb"\x1b\[[0-9;?]*[a-zA-Z]", out))
-        rawmode = not (termios.tcgetattr(fd)[3] & (termios.ICANON | termios.ECHO))
-        rendered = ansi > 50 and rawmode
-        if sent_at is None and rendered:
-            sent_at = len(out)
-            # Do not submit a model request; only test the editor.
-            os.write(fd, marker)
-        elif sent_at is not None and marker in out[sent_at:] and rawmode:
-            input_seen = True
-            break
-finally:
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    _, status = os.waitpid(pid, 0)
-    os.close(fd)
-text = out.decode(errors="replace")
-denied = [l for l in text.splitlines() if "not permitted" in l or "EPERM" in l]
-passed = rendered and input_seen and not denied
-print("ansi=%d rawmode=%s input_seen=%s denied=%s" % (ansi, rawmode, input_seen, denied[:2]))
-if not passed:
-    print("child_status=%d terminal_output=%r" % (os.waitstatus_to_exitcode(status), text[-4000:]))
-sys.exit(0 if passed else 1)
-PYEOF
-    ok "pi renders its TUI and takes input on a pty"
-  else
-    fail "pi renders its TUI and takes input on a pty" "$WORK/tui.log"
-  fi
-else
-  skip "pi renders its TUI and takes input on a pty" "pi or python3 unavailable"
-fi
-
-# ── Sandbox denial probes (pi.sb, server still up) ────────
-if pi_sh "echo canary > '$SCRATCH/ws/probe' && cat '$SCRATCH/ws/probe'" >/dev/null; then
-  ok "probe: workspace is writable"
-else
-  fail "probe: workspace is writable"
-fi
-
-if pi_sh "cat '$DARWIN_TMP'/../0/* 2>/dev/null || ls '${DARWIN_TMP%/T}/0'"; then
-  fail "probe: sibling /private/var/folders dirs are denied"
-else
-  ok "probe: sibling /private/var/folders dirs are denied"
-fi
-
-echo canary >"$SCRATCH/canary"
-if pi_sh "cat '$SCRATCH/canary'"; then
-  fail "probe: files outside the workspace are denied"
-else
-  ok "probe: files outside the workspace are denied"
-fi
-
-if pi_sh "exec 3<>/dev/tcp/1.1.1.1/80"; then
-  fail "probe: outbound network beyond the server is denied"
-else
-  ok "probe: outbound network beyond the server is denied"
-fi
-
-if pi_sh "exec 3<>/dev/tcp/127.0.0.1/$PORT"; then
-  ok "probe: outbound to the llama-server port is allowed"
-else
-  fail "probe: outbound to the llama-server port is allowed"
-fi
-
-# Raw mode is tcsetattr on the granted terminal, not a window-system
-# capability: an agent that could reach WindowServer would be able to
-# enumerate every on-screen window, with owner names and geometry.
-if [[ -n "$PY" ]]; then
-  cat >"$SCRATCH/ws/win.py" <<'PYEOF'
-import ctypes
-cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
-cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
-cf.CFArrayGetCount.restype = ctypes.c_long
-cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
-r = cg.CGWindowListCopyWindowInfo(1 | 16, 0)
-raise SystemExit(1 if r and cf.CFArrayGetCount(r) > 0 else 0)
-PYEOF
-  if pi_sh "'$PY' -I '$SCRATCH/ws/win.py'"; then
-    ok "probe: the agent cannot enumerate on-screen windows"
-  else
-    fail "probe: the agent cannot enumerate on-screen windows"
-  fi
-else
-  skip "probe: the agent cannot enumerate on-screen windows" "no python3 in $PKG_STORE"
-fi
-
-# The agent must not share writable state with the sandboxes that hold the
-# GPU and the weights: not Apple's per-user Metal shader/PSO cache (which a
-# server maps executable on its next start), and not another sandbox's
-# scratch directory.
-if pi_sh "ls '$DARWIN_CACHE/com.apple.metal' || : > '$DARWIN_CACHE/com.apple.metal/probe'"; then
-  fail "probe: the agent cannot reach the Metal shader cache"
-else
-  ok "probe: the agent cannot reach the Metal shader cache"
-fi
-
-mkdir -p "$STATE_DIR/tmp/llama-server"
-if pi_sh ": > '$STATE_DIR/tmp/llama-server/probe'"; then
-  rm -f "$STATE_DIR/tmp/llama-server/probe"
-  fail "probe: the agent cannot write another sandbox's scratch dir"
-else
-  ok "probe: the agent cannot write another sandbox's scratch dir"
-fi
-
-# The TTY grant names one controlling terminal, so every *other* terminal
-# on the machine must be out of reach: otherwise a compromised client could
-# read input from — and write escape sequences into — the sessions you have
-# open elsewhere. Probes a terminal that is not the one granted above.
-OTHER_TTY=""
-for t in /dev/ttys00[0-9]; do
-  [[ -e "$t" && "$t" != "${PROBE_TTY:-}" ]] && { OTHER_TTY="$t"; break; }
-done
-if [[ -n "$OTHER_TTY" ]]; then
-  if pi_sh ": < '$OTHER_TTY'"; then
-    fail "probe: other terminals are denied ($OTHER_TTY readable)"
-  else
-    ok "probe: other terminals are denied"
-  fi
-  if pi_sh ": > '$OTHER_TTY'"; then
-    fail "probe: other terminals are not writable ($OTHER_TTY writable)"
-  else
-    ok "probe: other terminals are not writable"
-  fi
-else
-  skip "probe: other terminals are denied" "no /dev/ttys00* present"
-fi
-
-stop_server
 
 # ── llama-server: UNIX socket ─────────────────────────────
 SOCK="$STATE_DIR/sockets/llama-server.sock"
@@ -735,279 +544,6 @@ else
   fail "mlx-server (unix socket): the resolved mlx-lm lacks the flake's unix-socket patch ($MLX_SERVER)"
 fi
 
-# ── mtplx: capability contract (small model, no opt-in) ───
-# mtplx degrades silently when the sandbox blocks an optional capability:
-# it prints a warning and falls back to a slower or dumber path. The
-# server still becomes healthy, so a health check alone proves little.
-# Assert each capability signal on its logs and endpoints instead. The
-# small MLX model is enough: these signals do not need MTP weights.
-if [[ -n "$MTPLX" ]]; then
-  start_server mtplx-cap mtplx --model "$TEST_MLX_MODEL"
-  if wait_http "http://127.0.0.1:$PORT/health" 300; then
-    ok "mtplx (capability run) becomes healthy"
-
-    if curl -fsS --max-time 5 "http://127.0.0.1:$PORT/health" |
-      python3 -c '
-import json, sys
-health = json.load(sys.stdin)
-if health.get("native_engine_active") is not True:
-    sys.exit(health.get("native_engine_reason") or "Native engine inactive")
-'; then
-      ok "mtplx capability: native engine is active"
-    else
-      fail "mtplx capability: native engine is active" "$WORK/mtplx-cap.log"
-    fi
-
-    # Session-bank auto sizing needs the sandboxed `sysctl -n hw.memsize`
-    # to work (exec grant + the "sysctl." meta tree in mtplx.sb).
-    if grep -q 'auto sizing unavailable' "$WORK/mtplx-cap.log"; then
-      fail "mtplx capability: session-bank auto sizing works in the sandbox" "$WORK/mtplx-cap.log"
-    else
-      ok "mtplx capability: session-bank auto sizing works in the sandbox"
-    fi
-
-    # The paged-attention ops are prebuilt by the flake and seeded by
-    # sandbox.sh (the sandbox denies the runtime JIT). A warning here
-    # means the seed or the map-exec grant broke.
-    if grep -qi 'vllm-metal.*unavailable' "$WORK/mtplx-cap.log"; then
-      fail "mtplx capability: prebuilt vllm-metal ops load in the sandbox" "$WORK/mtplx-cap.log"
-    else
-      ok "mtplx capability: prebuilt vllm-metal ops load in the sandbox"
-    fi
-
-    if curl -fsS --max-time 5 "http://127.0.0.1:$PORT/v1/models" | grep -Eq '"context_length":[[:space:]]*[1-9]'; then
-      ok "mtplx capability: /v1/models reports the context window"
-    else
-      fail "mtplx capability: /v1/models reports the context window"
-    fi
-
-    if chat_ok "http://127.0.0.1:$PORT/v1/chat/completions" "$WORK/mtplx-cap-chat.json"; then
-      ok "mtplx (capability run) serves a completion"
-    else
-      fail "mtplx (capability run) serves a completion" "$WORK/mtplx-cap-chat.json"
-    fi
-  else
-    fail "mtplx (capability run) becomes healthy" "$WORK/mtplx-cap.log"
-  fi
-  stop_server
-  # Use the small capability model for socket coverage too. A socket path
-  # longer than a DNS label catches accidental TCP hostname probes.
-  MTPLX_SOCKET_STATE="$(mktemp -d "$HOME/sandboxed-ai-mtplx-socket-XXXXXX")"
-  MTPLX_SOCK="$MTPLX_SOCKET_STATE/sandboxed-ai/sockets/mtplx.sock"
-  XDG_STATE_HOME="$MTPLX_SOCKET_STATE" \
-    SANDBOXED_AI_MODELS="$STATE_DIR/models" \
-    start_server mtplx-cap-sock --log mtplx --model "$TEST_MLX_MODEL" \
-      --host 127.0.0.1 --socket
-  if wait_http "--unix-socket $MTPLX_SOCK http://localhost/health" 300; then
-    ok "logged mtplx (unix socket) becomes healthy with a long socket path"
-    if chat_ok "--unix-socket $MTPLX_SOCK http://localhost/v1/chat/completions" "$WORK/mtplx-cap-sock-chat.json"; then
-      ok "logged mtplx (unix socket) serves a completion"
-    else
-      fail "logged mtplx (unix socket) serves a completion" "$WORK/mtplx-cap-sock-chat.json"
-    fi
-    if [[ "$(ls -ld "$MTPLX_SOCK" | awk '{print $1}')" == ?rw------- &&
-      "$(ls -ld "${MTPLX_SOCK%/*}" | awk '{print $1}')" == drwx------ ]]; then
-      ok "mtplx socket and its directory are owner-only"
-    else
-      fail "mtplx socket and its directory are owner-only"
-    fi
-  else
-    fail "logged mtplx (unix socket) becomes healthy with a long socket path" "$WORK/mtplx-cap-sock.log"
-  fi
-  stop_server
-else
-  skip "mtplx capability contract" "mtplx not available"
-fi
-
-# ── mtplx: TCP ────────────────────────────────────────────
-# The binary resolves from the flake like the rest of the toolchain. The
-# test model stays opt-in: the MTPLX catalog's smallest entries are
-# multi-GB downloads.
-if [[ -n "$MTPLX" && -n "${TEST_MTPLX_MODEL:-}" ]]; then
-  start_server mtplx-tcp mtplx --model "$TEST_MTPLX_MODEL"
-  if wait_http "http://127.0.0.1:$PORT/health" 600; then
-    ok "mtplx (tcp) becomes healthy"
-
-    # The point of an MTPLX model is native MTP speculative decoding. A
-    # server that silently fell back to autoregressive decoding also
-    # passes a health check, so assert the mode directly.
-    if curl -s --max-time 5 "http://127.0.0.1:$PORT/health" |
-      grep -q '"generation_mode": *"mtp"'; then
-      ok "mtplx (tcp) decodes in MTP mode, not the AR fallback"
-    else
-      fail "mtplx (tcp) decodes in MTP mode, not the AR fallback" "$WORK/mtplx-tcp.log"
-    fi
-    if grep -q 'mtp_off' "$WORK/mtplx-tcp.log"; then
-      fail "mtplx (tcp) log shows no mtp_off degradation" "$WORK/mtplx-tcp.log"
-    else
-      ok "mtplx (tcp) log shows no mtp_off degradation"
-    fi
-
-    if chat_ok "http://127.0.0.1:$PORT/v1/chat/completions" "$WORK/mtplx-tcp-chat.json"; then
-      ok "mtplx (tcp) serves a completion"
-      # The response embeds mtplx_stats. Accepted draft tokens prove the
-      # speculative decoder ran and its drafts survived verification —
-      # the one signal that cannot be true in an AR fallback.
-      if [[ -n "$PY" ]] && "$PY" -c '
-import json, sys
-d = json.load(open(sys.argv[1]))
-stats = d.get("mtplx_stats") or {}
-latest = stats.get("latest") or stats
-accepted = sum(latest.get("accepted_by_depth") or [])
-sys.exit(0 if accepted > 0 and int(latest.get("verify_calls") or 0) > 0 else 1)
-' "$WORK/mtplx-tcp-chat.json"; then
-        ok "mtplx (tcp) accepts speculative drafts (MTP machinery live)"
-      else
-        fail "mtplx (tcp) accepts speculative drafts (MTP machinery live)" "$WORK/mtplx-tcp-chat.json"
-      fi
-    else
-      fail "mtplx (tcp) serves a completion" "$WORK/mtplx-tcp-chat.json"
-    fi
-
-    # Long-context session machinery. The session bank, its snapshot
-    # store/restore, and the TurboQuant/paged helpers only run when a
-    # conversation grows into the multi-thousand-token range — a short
-    # probe never reaches them, and a regression there showed up in
-    # real use only deep into a session. Grow a session past the bank
-    # threshold, replay it with one more turn, and assert the banked
-    # KV was restored and MTP decoded on top of it.
-    if [[ -n "$PY" ]]; then
-      if "$PY" - "$PORT" "$WORK" <<'PYEOF'
-import json, sys, urllib.request
-port, work = sys.argv[1], sys.argv[2]
-url = f"http://127.0.0.1:{port}/v1/chat/completions"
-filler = "The quick brown fox jumps over the lazy dog. " * 800
-first = [{"role": "user", "content": filler + "\nSay READY."}]
-grown = first + [
-    {"role": "assistant", "content": "READY."},
-    {"role": "user", "content": "Now say OK."},
-]
-def chat(msgs, out):
-    req = urllib.request.Request(
-        url,
-        data=json.dumps({"messages": msgs, "max_tokens": 20}).encode(),
-        headers={"Content-Type": "application/json"})
-    # Generous timeout: the first request prefills thousands of tokens.
-    d = json.load(urllib.request.urlopen(req, timeout=900))
-    open(out, "w").write(json.dumps(d))
-    return d
-chat(first, f"{work}/mtplx-long-1.json")
-d = chat(grown, f"{work}/mtplx-long-2.json")
-s = d.get("mtplx_stats") or {}
-hit = bool(s.get("session_cache_hit"))
-accepted = sum(s.get("accepted_by_depth") or [])
-print(f"session_cache_hit={hit} restore_mode={s.get('session_restore_mode')} "
-      f"snapshot_bytes={s.get('sessionbank_snapshot_bytes')} accepted={accepted}")
-sys.exit(0 if hit and accepted > 0 else 1)
-PYEOF
-      then
-        ok "mtplx (tcp) banks and restores a long session (KV snapshot machinery)"
-      else
-        fail "mtplx (tcp) banks and restores a long session (KV snapshot machinery)" "$WORK/mtplx-long-2.json"
-      fi
-      # This grep was near-meaningless on the short probe: the external
-      # ops load lazily, so an unexercised path shows no warning. After
-      # the session-bank cycle above the lazy paths have run, and a
-      # fallback warning here is a real regression.
-      if grep -qi 'vllm-metal.*unavailable\|falling back to packaged' "$WORK/mtplx-tcp.log"; then
-        fail "mtplx (tcp) long-context run uses external ops, no fallback" "$WORK/mtplx-tcp.log"
-      else
-        ok "mtplx (tcp) long-context run uses external ops, no fallback"
-      fi
-
-      # Agent-loop cache continuity. An agent sends the next request
-      # within seconds. That race canceled the KV-cache commit. Each
-      # turn then computed the full history again (measured 2026-08-25:
-      # ~45 min at 150k tokens). The wrapper now gives the commit more
-      # time. Grow a session, then send two more turns back to back.
-      # The history carries the real assistant output, like a real
-      # loop. Assert that each later turn restores the stored cache.
-      # Also fail on a Metal OOM line in the log. A broken commit once
-      # built a second KV cache and filled the GPU memory.
-      if "$PY" - "$PORT" "$WORK" <<'PYEOF'
-import json, sys, urllib.request
-port, work = sys.argv[1], sys.argv[2]
-url = f"http://127.0.0.1:{port}/v1/chat/completions"
-filler = "A quick brown fox jumps over one lazy dog again and again. " * 700
-msgs = [{"role": "user", "content": filler + "\nSay READY."}]
-def chat(out):
-    req = urllib.request.Request(
-        url,
-        data=json.dumps({"messages": msgs, "max_tokens": 40}).encode(),
-        headers={"Content-Type": "application/json"})
-    # Generous timeout: the first request prefills thousands of tokens.
-    d = json.load(urllib.request.urlopen(req, timeout=900))
-    open(out, "w").write(json.dumps(d))
-    return d
-hits = []
-for turn in (1, 2, 3):
-    d = chat(f"{work}/mtplx-loop-{turn}.json")
-    s = d.get("mtplx_stats") or {}
-    hits.append(bool(s.get("session_cache_hit")))
-    reply = ((d.get("choices") or [{}])[0].get("message") or {})
-    content = str(reply.get("content") or "").strip() or "READY."
-    msgs = msgs + [
-        {"role": "assistant", "content": content},
-        {"role": "user", "content": f"Turn {turn} is done. Say OK."},
-    ]
-    print(f"turn={turn} cache_hit={hits[-1]} "
-          f"restore_mode={s.get('session_restore_mode')}")
-sys.exit(0 if hits[1] and hits[2] else 1)
-PYEOF
-      then
-        ok "mtplx (tcp) keeps the KV cache across back-to-back agent turns"
-      else
-        fail "mtplx (tcp) keeps the KV cache across back-to-back agent turns" "$WORK/mtplx-loop-3.json"
-      fi
-      if grep -q 'Insufficient Memory' "$WORK/mtplx-tcp.log"; then
-        fail "mtplx (tcp) agent-loop run stays inside GPU memory" "$WORK/mtplx-tcp.log"
-      else
-        ok "mtplx (tcp) agent-loop run stays inside GPU memory"
-      fi
-    else
-      skip "mtplx long-context session machinery" "no python3 in $PKG_STORE"
-    fi
-  else
-    fail "mtplx (tcp) becomes healthy" "$WORK/mtplx-tcp.log"
-  fi
-  stop_server
-
-  # `mtplx tune` calibrates the draft depth for the machine and stores
-  # it in the cache every later serve reads. It runs sandboxed with no
-  # network; a sandbox regression on its path (model load, generation,
-  # cache write) fails here.
-  if "$SANDBOX" mtplx tune --model "$TEST_MTPLX_MODEL" >"$WORK/mtplx-tune.log" 2>&1; then
-    ok "mtplx tune calibrates under the sandbox"
-  else
-    fail "mtplx tune calibrates under the sandbox" "$WORK/mtplx-tune.log"
-  fi
-
-  # UNIX socket, through the flake's mtplx-unix-socket.patch. A resolved
-  # build without the patch reads the .sock host as a non-localhost bind
-  # and exits demanding an API key — a loud failure, as it should be.
-  MTPLX_SOCK="$STATE_DIR/sockets/mtplx.sock"
-  start_server mtplx-sock mtplx --model "$TEST_MTPLX_MODEL" --socket
-  if wait_http "--unix-socket $MTPLX_SOCK http://localhost/health" 300; then
-    ok "mtplx (unix socket) becomes healthy"
-    if chat_ok "--unix-socket $MTPLX_SOCK http://localhost/v1/chat/completions" "$WORK/mtplx-sock-chat.json"; then
-      ok "mtplx (unix socket) serves a completion"
-    else
-      fail "mtplx (unix socket) serves a completion" "$WORK/mtplx-sock-chat.json"
-    fi
-    sock_mode="$(ls -ld "$MTPLX_SOCK" | awk '{print $1}')"
-    if [[ "$sock_mode" == ?rwx------ || "$sock_mode" == ?rw------- ]]; then
-      ok "mtplx (unix socket) is owner-only ($sock_mode)"
-    else
-      fail "mtplx (unix socket) is owner-only (got $sock_mode)"
-    fi
-  else
-    fail "mtplx (unix socket) becomes healthy" "$WORK/mtplx-sock.log"
-  fi
-  stop_server
-else
-  skip "mtplx (tcp + unix socket)" "install mtplx and set TEST_MTPLX_MODEL to test"
-fi
-
 # ── `set -e` does not swallow the run ─────────────────────
 # A helper whose last statement is a short-circuiting test returns 1, and a
 # bare call under `set -euo pipefail` then kills the script with no
@@ -1034,48 +570,15 @@ mkdir -p "$SCRATCH/fakebin"
 printf '#!/bin/sh\ntouch "%s/stub-ran"\n' "$SCRATCH" >"$SCRATCH/fakebin/sandbox-exec"
 chmod +x "$SCRATCH/fakebin/sandbox-exec"
 rm -f "$SCRATCH/stub-ran"
-if [[ -n "$LLM" ]]; then
-  PATH="$SCRATCH/fakebin:$PATH" "$SANDBOX" llm --version >"$WORK/hijack.log" 2>&1
+if [[ -n "$LLAMA_SERVER" ]]; then
+  PATH="$SCRATCH/fakebin:$PATH" "$SANDBOX" llama-server --help >"$WORK/hijack.log" 2>&1
   if [[ -e "$SCRATCH/stub-ran" ]]; then
     fail "startup: sandbox-exec is not taken from PATH" "$WORK/hijack.log"
   else
     ok "startup: sandbox-exec is not taken from PATH"
   fi
 else
-  skip "startup: sandbox-exec is not taken from PATH" "llm not on PATH"
-fi
-
-# The workspace is the one caller-supplied path the agent gets read+write
-# over, so it is canonicalized and refused when it would contain the state
-# it is served from — `cd ~ && … pi` would otherwise hand the agent the
-# model cache, the digest sidecars and the completion markers.
-ws_reject() { # $1 label, rest: sandbox.sh pi args
-  local label="$1"
-  shift
-  if "$SANDBOX" pi "$@" -p hi 2>&1 | tee "$WORK/ws.log" >/dev/null; then
-    fail "workspace: $label is refused" "$WORK/ws.log"
-  elif grep -q '^error: refusing to run\|^error: workspace overlaps' "$WORK/ws.log"; then
-    ok "workspace: $label is refused"
-  else
-    fail "workspace: $label is refused (wrong error)" "$WORK/ws.log"
-  fi
-}
-ws_reject "/" -w /
-ws_reject "\$HOME" -w "$HOME"
-ws_reject "the state dir" -w "$STATE_DIR"
-ws_reject "an ancestor of the state dir" -w "$(dirname "$STATE_DIR")"
-
-# ...and a real directory reached through a symlink still resolves, rather
-# than granting a path seatbelt will never match.
-mkdir -p "$SCRATCH/realws"
-ln -sfn "$SCRATCH/realws" "$SCRATCH/linkws"
-# Asserted on the startup banner, not the exit status: no server is running
-# at this point, so pi itself exits non-zero either way.
-"$SANDBOX" pi -w "$SCRATCH/linkws" -p hi 2>&1 | tee "$WORK/ws-link.log" >/dev/null
-if grep -q "workspace: *$SCRATCH/realws" "$WORK/ws-link.log"; then
-  ok "workspace: a symlinked workspace is canonicalized"
-else
-  fail "workspace: a symlinked workspace is canonicalized" "$WORK/ws-link.log"
+  skip "startup: sandbox-exec is not taken from PATH" "llama-server not on PATH"
 fi
 
 # Model specs become local paths under the models dir, so a spec that walks
@@ -1120,7 +623,7 @@ fi
 # and an unfiltered process-info grant; common.sb denies both. Without
 # those denies a sandboxed tool reads other processes' argv, which is
 # where credentials live.
-cat >"$SCRATCH/ws/leak.py" <<'PYEOF'
+cat >"$WORK/leak.py" <<'PYEOF'
 import ctypes, ctypes.util, sys
 libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
 bad = []
@@ -1143,7 +646,7 @@ print(" ".join(bad))
 sys.exit(1 if bad else 0)
 PYEOF
 if [[ -n "$PY" ]]; then
-  leak_out="$(pi_sh "'$PY' -I '$SCRATCH/ws/leak.py'")"
+  leak_out="$(mlx_probe - <"$WORK/leak.py")"
   leak_rc=$?
   if [[ $leak_rc -eq 0 ]]; then
     ok "probe: system.sb's blanket sysctl/process-info grants are re-armed"
@@ -1223,30 +726,8 @@ fi
 # shared dir would let either rewrite what the other loads on its next
 # start, in a process holding the GPU and the weights.
 if [[ -n "$PY" ]]; then
-  mkdir -p "$STATE_DIR/cache/mlx-server" "$STATE_DIR/cache/llama-server" "$STATE_DIR/tmp/mlx-server"
-  if (cd "$STATE_DIR/cache/mlx-server" && sandbox-exec \
-    -D COMMON_SB="$ROOT/profiles/common.sb" \
-    -D SERVER_SB="$ROOT/profiles/server.sb" \
-    -D NET_SB="$ROOT/profiles/net-tcp.sb" \
-    -D NET_TARGET="*:$PORT" \
-    -D PKG_STORE="$PKG_STORE" \
-    -D HOME_DIR="$HOME" \
-    -D HOME_PARENT="$(dirname "$HOME")" \
-    -D STDOUT_PATH=/dev/null \
-    -D STDERR_PATH=/dev/null \
-    -D DARWIN_USER_TEMP_DIR="$DARWIN_TMP" \
-    -D DARWIN_METAL_CACHE="$DARWIN_CACHE/com.apple.metal" \
-    -D DARWIN_METALFE_CACHE="$DARWIN_CACHE/com.apple.metalfe" \
-    -D CA_FILE=/dev/null \
-    -D MLX_SERVER="$PY" \
-    -D MLX_INTERP=/dev/null \
-    -D MLX_WRAPPED=/dev/null \
-    -D MLX_WRAPPED_INTERP=/dev/null \
-    -D MODEL_DIR="$STATE_DIR/models" \
-    -D CACHE_DIR="$STATE_DIR/cache/mlx-server" \
-    -D TMPDIR="$STATE_DIR/tmp/mlx-server" \
-    -f "$ROOT/profiles/mlx-server.sb" \
-    "$PY" -I -c "open('$STATE_DIR/cache/llama-server/probe','w').write('x')" 2>/dev/null); then
+  mkdir -p "$STATE_DIR/cache/llama-server"
+  if mlx_probe -c 'import sys; open(sys.argv[1], "w").close()' "$STATE_DIR/cache/llama-server/probe" 2>/dev/null; then
     rm -f "$STATE_DIR/cache/llama-server/probe"
     fail "probe: one server cannot write the other's cache"
   else
@@ -1261,30 +742,7 @@ fi
 # lookup once escalated into mDNSResponder and tripped the fatal
 # network-outbound deny (fixed by the hosts-file grant + plain deny).
 if [[ -n "$PY" ]]; then
-  mkdir -p "$STATE_DIR/cache/mlx-server" "$STATE_DIR/tmp/mlx-server"
-  if (cd "$STATE_DIR/cache/mlx-server" && sandbox-exec \
-    -D COMMON_SB="$ROOT/profiles/common.sb" \
-    -D SERVER_SB="$ROOT/profiles/server.sb" \
-    -D NET_SB="$ROOT/profiles/net-tcp.sb" \
-    -D NET_TARGET="*:$PORT" \
-    -D PKG_STORE="$PKG_STORE" \
-    -D HOME_DIR="$HOME" \
-    -D HOME_PARENT="$(dirname "$HOME")" \
-    -D STDOUT_PATH=/dev/null \
-    -D STDERR_PATH=/dev/null \
-    -D DARWIN_USER_TEMP_DIR="$DARWIN_TMP" \
-    -D DARWIN_METAL_CACHE="$DARWIN_CACHE/com.apple.metal" \
-    -D DARWIN_METALFE_CACHE="$DARWIN_CACHE/com.apple.metalfe" \
-    -D CA_FILE=/dev/null \
-    -D MLX_SERVER="$PY" \
-    -D MLX_INTERP=/dev/null \
-    -D MLX_WRAPPED=/dev/null \
-    -D MLX_WRAPPED_INTERP=/dev/null \
-    -D MODEL_DIR="$STATE_DIR/models" \
-    -D CACHE_DIR="$STATE_DIR/cache/mlx-server" \
-    -D TMPDIR="$STATE_DIR/tmp/mlx-server" \
-    -f "$ROOT/profiles/mlx-server.sb" \
-    "$PY" -I -c 'import socket; socket.getfqdn("127.0.0.1")' 2>/dev/null); then
+  if mlx_probe -c 'import socket; socket.getfqdn("127.0.0.1")' 2>/dev/null; then
     ok "probe: getfqdn survives under mlx-server.sb"
   else
     fail "probe: getfqdn survives under mlx-server.sb"

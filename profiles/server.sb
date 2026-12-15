@@ -37,11 +37,7 @@
 ;; ── Apple's per-user temp/cache (servers only) ───────────
 ;; Metal and CoreFoundation reach these via confstr(_CS_DARWIN_USER_*_DIR);
 ;; TMPDIR cannot redirect them, and shader compilation needs to map from
-;; them executable. Granted here rather than in common.sb so the clients —
-;; which have no GPU work to do — cannot reach the shader/PSO cache that a
-;; server later loads while holding the GPU and the weights. Within the
-;; cache only Metal's own two namespaces are granted; the other ~200 belong
-;; to unrelated applications. sandbox.sh creates them if absent.
+;; them executable. Limit cache access to the Metal directories.
 (allow file-read* file-write* file-map-executable file-lock
   (subpath (param "DARWIN_USER_TEMP_DIR"))
   (subpath (param "DARWIN_METAL_CACHE"))

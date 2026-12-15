@@ -1,6 +1,5 @@
 ; vim:ft=scheme
-;; common.sb — base rules imported first by every profile; the servers
-;; additionally import server.sb, the clients client.sb.
+;; Import these rules before the tool-specific rules.
 ;;
 ;; What is not here is deliberate: system.sb already grants the system
 ;; libraries, /dev/null and the standard streams. tests/ablate.py keeps
@@ -60,10 +59,7 @@
   (subpath "/private/var/folders"))
 
 ;; ── Inherited stdout/stderr ──────────────────────────────
-;; Where the caller redirected them, when that is a file: the descriptor
-;; is already open, but a runtime that stats or reopens its own stdio (as
-;; Node does at startup) needs the path to resolve. sandbox.sh passes
-;; /dev/null when they are a pipe or a terminal.
+;; Use /dev/null for pipes and terminals.
 (allow file-read-metadata file-write-data
   (literal (param "STDOUT_PATH"))
   (literal (param "STDERR_PATH")))

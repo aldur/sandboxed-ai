@@ -1,31 +1,17 @@
-# Sandbox local AI agents on macOS
+# Sandbox local inference on macOS
 
-This repository provides `sandbox-exec` profiles to run:
+[sandbox.sh](./sandbox.sh) runs [llama.cpp][0] and [MLX][1] under macOS
+`sandbox-exec`. It supports `llama-server`, `llama-bench`, and `mlx-server`.
+To use Pi, see [Run Pi offline](#run-pi-offline).
 
-1. [`llama-server`][1]
-1. [`mlx_lm.server`][5]
-1. [MTPLX][6]
-1. [`pi`][4]
-1. [`simonw/llm`][3]
+See [this background article][2] for the sandbox design and Qwen3.5 tests.
 
-[sandbox.sh](./sandbox.sh) script takes care of setting up the sandbox
-and configuring the tools.
+## Start a server
 
-See [this blog post][0] for background, more info, and Qwen3.5 test-runs.
-
-## Sandboxing: how to
-
-> [!TIP]
-> If you use `nix`, you can just run `nix run github:aldur/sandboxed-ai
-> llama-server` or `nix shell github:aldur/sandboxed-ai` to bring
-> `sandboxed-ai`, `pi`, etc into PATH.
-
-`nix develop` includes llama.cpp and the client tools. Select another engine
-with `nix develop .#mlx-lm`, `nix develop .#mlx-vlm`, or
-`nix develop .#mtplx`. The `mlx-vlm` shell also includes `mlx-lm`.
-Use `nix develop .#e2e` for all engines and test tools.
-
-The [sandbox.sh](./sandbox.sh) script does the heavy lifting.
+Run `nix shell github:aldur/sandboxed-ai` to put `sandboxed-ai` on your PATH.
+From this checkout, use `nix develop` for llama.cpp, `nix develop .#mlx-lm` for
+MLX text models, or `nix develop .#mlx-vlm` for MLX text and vision models. Use
+`nix develop .#e2e` for all engines and test tools.
 
 ### `llama.cpp`
 
@@ -48,14 +34,13 @@ brew install llama.cpp
   --jinja --chat-template-file froggeric/Qwen-Fixed-Chat-Templates:chat_template.jinja
 ```
 
-The sandbox is default-deny and only allows access to the GPU and the models.
-Network access is disabled for `llama-server`. Models, draft models, and
-chat templates are downloaded through `curl` (outside of the sandbox) and
-checksum-verified. The sandbox reads them read-only.
+The launcher downloads models, draft models and chat templates with `curl` in a
+separate sandbox. It verifies the checksums and gives the server read-only
+access to the files. Use `--socket` for local inference without a TCP listener.
 
 ### `mlx-lm`
 
-[MLX][5]'s `mlx_lm.server` exposes the an OpenAI-compatible API as well
+The MLX server provides an OpenAI-compatible API.
 
 ```bash
 # Install mlx_lm or use `nix develop .#mlx-lm`
@@ -68,48 +53,11 @@ brew install mlx-lm
 # Use `nix develop .#mlx-vlm` to include vision support.
 ```
 
-### MTPLX
-
-[MTPLX][6] serves MLX models, has built-in MTP support, and  speaks OpenAI and
-Anthropic API.
-
-```bash
-# Install mtplx or use `nix develop .#mtplx`
-brew install youssofal/mtplx/mtplx
-
-# Sandbox it and run it
-./sandbox.sh mtplx --model Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed
-
-# Optional: calibrate the draft depth for your machine
-./sandbox.sh mtplx tune --model Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed
-```
-
-The sandbox has the same posture of `mlx-lm`. The server runs offline and reads
-the weights read-only. It binds `127.0.0.1:8080` by default; `--host
-/path/llama.sock` serves on a UNIX domain socket instead. The sandbox denies
-the fan-control helper that `tune` normally spawns, so tuning runs with a bit
-more timing noise.
-
-### `pi`
-
-```bash
-nix develop
-sandboxed-ai pi
-```
-
-The launcher uses Pi with `pi-openai-discovery`. It reads the local model list
-and context size from `/v1/models`. Use `-w` to select a workspace.
-
-The sandbox prevents `pi` from reaching the internet and constrains writes
-to the workspace (the current directory by default). See [this blog post][0]
-for how to run un-sandboxed agents in a Linux VM that connect to the local
-server instance.
-
 ## Time Machine
 
 Downloaded models, server caches, and temporary files can take substantial
-backup space. After running a server once, exclude these directories from
-Time Machine:
+backup space. After running a server once, exclude these directories from Time
+Machine:
 
 ```bash
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/sandboxed-ai"
@@ -120,8 +68,8 @@ tmutil addexclusion \
 ```
 
 These paths default to `~/.local/state/sandboxed-ai/{models,cache,tmp}` and
-honor `XDG_STATE_HOME` and `SANDBOXED_AI_MODELS`. Agent homes and logs remain
-eligible for backup.
+honor `XDG_STATE_HOME` and `SANDBOXED_AI_MODELS`. Logs remain eligible for
+backup.
 
 ## Logs
 
@@ -133,7 +81,7 @@ Use `--log` to save stdout and stderr while still displaying them:
 
 ## Sockets
 
-Use `--socket` with `llama-server`, `mlx-server`, or `mtplx` to serve on a
+Use `--socket` with `llama-server` or `mlx-server` to serve on a
 private UNIX socket:
 
 ```bash
@@ -143,6 +91,12 @@ curl --unix-socket ~/.local/state/sandboxed-ai/sockets/llama-server.sock http://
 
 Use `--host /path/to/custom.sock` for a custom socket location.
 
+## Run Pi offline
+
+Start `llama-server` with `--socket` as shown in [Sockets](#sockets).
+Leave it running and follow the [offline Pi instructions in aldur/dotfiles][3]
+in a second terminal.
+
 ## Usage
 
 ```bash
@@ -150,16 +104,12 @@ Usage: sandbox.sh [--log] <command> [options]
 
 Logging (before the command):
   --log                 Save stdout/stderr under $STATE_DIR/logs and keep
-                        displaying output. For pi, use non-interactive -p.
+                        displaying output.
 
 Commands:
   llama-server  Start the llama-server (sandboxed)
   llama-bench   Run llama-bench (sandboxed, no network)
   mlx-server    Start mlx_lm.server (sandboxed)
-  mtplx         Start the MTPLX server (sandboxed); `mtplx tune` runs its
-                draft-depth calibration (sandboxed, no network)
-  pi            Start pi with local model discovery (sandboxed)
-  llm           Run llm CLI (sandboxed)
 
 llama-server options:
   --model SPEC          Local path, HF file (org/repo:file.gguf), or
@@ -199,30 +149,6 @@ mlx-server options:
   --port PORT           TCP port to bind (default 8080).
   All other flags are passed through to the server.
 
-mtplx options:
-  tune                  Leading word: run `mtplx tune` instead of serving.
-                        Same sandbox, no network; the tuned draft depth
-                        lands in the cache and every later serve uses it.
-  --model SPEC          Local model directory or HF repo of an MTPLX-ready
-                        MLX model (e.g. Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed).
-                        The full repo downloads host-side; the server then
-                        runs with no network at all.
-  --socket              Use a private socket at $STATE_DIR/sockets/mtplx.sock.
-  --host ADDR           TCP address to bind (default 127.0.0.1), or a
-                        UNIX domain socket when ADDR ends in .sock.
-  --port PORT           TCP port to bind (default 8080).
-  All other flags are passed through to `mtplx serve` (or `mtplx tune`).
-
-pi options:
-  -w, --workspace DIR   Workspace directory (default: current directory)
-  --port PORT           Port of the running server (default 8080)
-  Additional args are passed through to pi.
-
-llm options:
-  --port PORT           Port of the running server (default 8080)
-  All other args are passed through to llm (use its -m to pick a model;
-  the default model is preset to the running server's).
-
 Environment:
   XDG_STATE_HOME     Parent of the per-user dir holding models, caches and
                      each tool's home (default: ~/.local/state)
@@ -232,16 +158,12 @@ Environment:
   SANDBOXED_AI_PROG  Program name shown in this help (set by the Nix wrapper)
   MODEL              Model spec (overridden by --model)
   MMPROJ             Projector spec (overridden by --mmproj)
-  LLAMA_SERVER, LLAMA_BENCH, MLX_SERVER, MLX_VLM_SERVER, MTPLX, PI, LLM, CURL
+  LLAMA_SERVER, LLAMA_BENCH, MLX_SERVER, MLX_VLM_SERVER, CURL
                      Explicit binary paths (fallback: PATH lookup)
   NIX_SSL_CERT_FILE  CA bundle granted read-only to the mlx sandbox
-  LLAMA_API_KEY, OPENAI_API_KEY
-                     Client API keys; local servers accept the "dummy" default
 ```
 
-[0]: https://aldur.blog/articles/2026/03/12/sandboxing-local-models-on-macos
-[1]: https://github.com/ggml-org/llama.cpp
-[3]: https://github.com/simonw/llm
-[4]: https://pi.dev/
-[5]: https://github.com/ml-explore/mlx-lm
-[6]: https://github.com/youssofal/MTPLX
+[0]: https://github.com/ggml-org/llama.cpp
+[1]: https://github.com/ml-explore/mlx-lm
+[2]: https://aldur.blog/articles/2026/03/12/sandboxing-local-models-on-macos
+[3]: https://github.com/aldur/dotfiles/blob/master/base_hosts/pi-container/README.md#offline-inference-on-macos

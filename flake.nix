@@ -66,8 +66,6 @@
             }
           );
 
-      llm = pkgs.llm.withPlugins { llm-llama-server = true; };
-
       # MLX equivalent of llama-server: `mlx_lm.server` (ml-explore/mlx-lm)
       # speaks the same OpenAI-compatible HTTP API (/v1/chat/completions,
       # /v1/models, /health) on localhost.
@@ -98,7 +96,6 @@
               )
             '';
           });
-          # mlx-vlm and mtplx must use the same socket patch.
           mlx-lm = pyPrev.mlx-lm.overrideAttrs (old: {
             patches = (old.patches or [ ]) ++ [ ./patches/mlx-lm-unix-socket.patch ];
             makeWrapperArgs = (old.makeWrapperArgs or [ ]) ++ filelockWrapperArgs;
@@ -174,135 +171,6 @@
         })
       );
 
-      # Build MTPLX from source. Its native engine reads the MLX array
-      # layout directly and requires the exact MLX version used at runtime.
-      mtplx = mlxPython.pkgs.toPythonApplication (
-        mlxPython.pkgs.buildPythonPackage rec {
-          pname = "mtplx";
-          version = "3.1.0";
-          pyproject = true;
-          src = pkgs.fetchPypi {
-            inherit pname version;
-            hash = "sha256-kXYScTC71w9VWuLnOGIJlwyaepwZZs/bUAbGVMJFeVE=";
-          };
-          # Serve on a UNIX domain socket when --host ends in .sock,
-          # mirroring llama-server's convention (see sandbox.sh --host).
-          # The socket-urls patch fixes the startup display for socket
-          # binds. It prints clean URLs and the socket path, not
-          # http://<path>:<port>.
-          # The silence-backoff patch doubles the stream-silence warning
-          # interval up to 16 min. A long prefill then logs a few
-          # lines, not one line per minute.
-          patches = [
-            ./patches/mtplx-unix-socket.patch
-            ./patches/mtplx-socket-urls.patch
-            ./patches/mtplx-silence-backoff.patch
-          ];
-          nativeBuildInputs = [
-            pkgs.cmake
-            pkgs.zsh
-          ];
-          dontUseCmakeConfigure = true;
-          env.MTPLX_REQUIRE_NATIVE = "1";
-          preBuild = "patchShebangs native/build.sh";
-          build-system = with mlxPython.pkgs; [
-            setuptools
-            wheel
-          ];
-          # Upstream pins tight ranges on the Metal stack; the package set
-          # carries what the overlay's wheel provides. Relax those pins
-          # rather than skip the check, so a truly missing dependency
-          # still fails the build.
-          pythonRelaxDeps = [
-            "mlx"
-            "mlx-lm"
-            "transformers"
-          ];
-          propagatedBuildInputs = with mlxPython.pkgs; [
-            fastapi
-            huggingface-hub
-            # The 'server' extra: grammar-constrained output (JSON schema,
-            # tool calls). Without it those requests fail at runtime.
-            llguidance
-            mlx
-            # A bare `mlx-lm` resolves to the outer `let` binding, which
-            # is the CLI application: `let` wins over `with` in Nix. The
-            # application has no `pythonModule` attribute, so
-            # makePythonPath below would drop it. Name the python module
-            # explicitly.
-            mlxPython.pkgs.mlx-lm
-            # The native engine must use the nanobind version of the MLX wheel.
-            (buildPythonPackage rec {
-              pname = "nanobind";
-              version = "2.15.0";
-              format = "wheel";
-              src = pkgs.fetchPypi {
-                inherit pname version format;
-                python = "py3";
-                hash = "sha256-kdrpMFxiQs9jqxGlxBWU4jTnoi/Z/MLFxLqAckq8F4c=";
-              };
-            })
-            numpy
-            pillow
-            pydantic
-            rich
-            safetensors
-            transformers
-            uvicorn
-          ];
-          # `mtplx serve` starts `sys.executable -m mtplx.server.openai`
-          # as a child process. Nix adds the site directories to the
-          # entry script only, not to the interpreter. The child process
-          # thus fails with ModuleNotFoundError. Export the same
-          # directories as PYTHONPATH so the child process finds them.
-          makeWrapperArgs = [
-            "--prefix"
-            "PYTHONPATH"
-            ":"
-            "${placeholder "out"}/${mlxPython.sitePackages}"
-            "--prefix"
-            "PYTHONPATH"
-            ":"
-            "${mlxPython.pkgs.makePythonPath propagatedBuildInputs}"
-          ]
-          ++ filelockWrapperArgs;
-          # Build the vendored vllm-metal paged-attention extension now,
-          # with mtplx's own build script. The runtime sandbox denies
-          # compilers, so the JIT can never run there; sandbox.sh seeds
-          # this prebuilt .so into the cache slot the JIT checks. The
-          # .so name carries the libmlx ABI fingerprint, so an mlx bump
-          # rebuilds it here and the seed stays correct.
-          postInstall = ''
-            export HOME="$TMPDIR/vllm-metal-home"
-            mkdir -p "$HOME"
-            PYTHONPATH="$out/${mlxPython.sitePackages}:$PYTHONPATH" \
-              python -c 'from vllm_metal.metal.build import build; print(build())'
-            install -Dm444 -t "$out/share/vllm-metal" \
-              "$HOME/.cache/vllm-metal/"_paged_ops-*
-          '';
-          # Only the macOS end-to-end test has access to Metal.
-          pythonImportsCheck = [
-            "mtplx"
-            "mtplx._engine"
-          ];
-        }
-      );
-
-      pi = dotfiles.packages.${system}.pi;
-      discovery = pkgs.callPackage "${dotfiles}/packages/pi/plugins/pi-openai-discovery" {
-        inherit (pi) modelsCatalog;
-      };
-      # Remove this backport when dotfiles includes 11eb0463.
-      localDiscovery = discovery.overrideAttrs (old: {
-        buildCommand = old.buildCommand + ''
-          substituteInPlace "$out/index.ts" \
-            --replace-quiet 'positive(entry.context_length,' 'positive(entry.meta?.n_ctx, entry.context_length,'
-        '';
-      });
-      pi-local = pkgs.writeShellScriptBin "pi" ''
-        exec ${pkgs.pi-coding-agent}/bin/pi -e ${localDiscovery}/index.ts "$@"
-      '';
-
       # Self-contained launcher exposed as `sandboxed-ai` on PATH. Bundles
       # sandbox.sh together with the seatbelt profiles (*.sb) and the runtime it
       # shells out to, so it needs nothing from the working tree. Profiles are
@@ -351,8 +219,6 @@
                     pkgs.findutils
                     pkgs.gnugrep
                     pkgs.gnused
-                    llm
-                    pi-local
                   ]
                   ++ engines
                 )
@@ -367,7 +233,6 @@
         llama-cpp
         mlx-lm
         mlx-vlm
-        mtplx
       ];
 
       mkDevShell = engines: pkgs.mkShell { packages = [ (mkSandboxedAi engines) ]; };
@@ -376,12 +241,8 @@
       packages.${system} = {
         inherit
           llama-cpp
-          llm
           mlx-lm
           mlx-vlm
-          mtplx
-          pi
-          pi-local
           sandboxed-ai
           ;
         default = sandboxed-ai;
@@ -396,7 +257,6 @@
           mlx-lm
           mlx-vlm
         ];
-        mtplx = mkDevShell [ mtplx ];
         e2e = pkgs.mkShell {
           packages = [
             sandboxed-ai

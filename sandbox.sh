@@ -11,8 +11,6 @@
 # Subcommand → seatbelt profile (all import common.sb; the servers also
 # import net-tcp.sb or net-unix.sb, chosen by a .sock --host):
 #   llama-server → llama-server.sb    mlx-server → mlx-server.sb
-#   mtplx        → mtplx.sb           llm        → llm.sb
-#   pi           → pi.sb
 #
 # sandbox-exec -D values are literal strings consumed by (param ...) in the
 # profiles — they parameterize path/address filters, never profile code.
@@ -34,16 +32,7 @@ PROFILES_DIR="$SCRIPT_DIR/profiles"
 PROG="${SANDBOXED_AI_PROG:-${0##*/}}"
 
 # ── Defaults ──────────────────────────────────────────────
-# PORT is fixed: the servers bind it and the clients dial it, so there is
-# nothing to communicate between runs.
-#
-# Everything this script owns — models, caches, scratch, each tool's home —
-# lives under STATE_DIR, per user and deliberately outside any workspace: a
-# client sandbox gets write access to its workspace, and must not be able to
-# reach what another sandbox trusts (server caches, model weights). The only
-# path taken from the caller is the workspace itself (pi's -w, default $PWD).
-# ($HOME here is the real one; subcommands re-root HOME only later. TMPDIR
-# stays unexported; each subcommand exports it for its sandboxed process.)
+# Give each server a separate home, cache and scratch directory.
 PORT=8080
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/sandboxed-ai"
 # Existing relocated state may be symlinked; seatbelt grants physical paths.
@@ -53,10 +42,6 @@ STATE_DIR="$(realpath "$STATE_DIR" 2>/dev/null || printf '%s' "$STATE_DIR")"
 # rewrite what the other loads on its next start — the same channel the
 # per-subcommand scratch dirs below close, one trust level up.
 CACHE_DIR="$STATE_DIR/cache"
-# Parent of the per-subcommand scratch dirs; each cmd_* appends its own name
-# before exporting it. One shared scratch would be a read-write channel
-# between the sandboxes — pi could drop files where llm or a server reads
-# them, which is exactly what the isolation above is meant to prevent.
 TMPDIR="$STATE_DIR/tmp"
 # Weights are large and often belong on another volume; SANDBOXED_AI_MODELS
 # relocates them. Give it a real path, not a symlink: seatbelt matches
@@ -88,9 +73,8 @@ SANDBOX_EXEC=/usr/bin/sandbox-exec
 # SIP-protected paths.
 GETCONF=/usr/bin/getconf
 LSOF=/usr/sbin/lsof
-TTY=/usr/bin/tty
 # PORT stays writable: the server subcommands take --port.
-readonly SCRIPT_DIR PROFILES_DIR PROG STATE_DIR MODELS_DIR HOME_DIR HOME_PARENT SANDBOX_EXEC GETCONF LSOF TTY
+readonly SCRIPT_DIR PROFILES_DIR PROG STATE_DIR MODELS_DIR HOME_DIR HOME_PARENT SANDBOX_EXEC GETCONF LSOF
 
 # ── Output & usage ────────────────────────────────────────
 die() {
@@ -175,16 +159,12 @@ Usage: $PROG [--log] <command> [options]
 
 Logging (before the command):
   --log                 Save stdout/stderr under $STATE_DIR/logs and keep
-                        displaying output. For pi, use non-interactive -p.
+                        displaying output.
 
 Commands:
   llama-server  Start the llama-server (sandboxed)
   llama-bench   Run llama-bench (sandboxed, no network)
   mlx-server    Start mlx_lm.server (sandboxed)
-  mtplx         Start the MTPLX server (sandboxed); \`mtplx tune\` runs its
-                draft-depth calibration (sandboxed, no network)
-  pi            Start pi with local model discovery (sandboxed)
-  llm           Run llm CLI (sandboxed)
 
 llama-server options:
   --model SPEC          Local path, HF file (org/repo:file.gguf), or
@@ -224,30 +204,6 @@ mlx-server options:
   --port PORT           TCP port to bind (default 8080).
   All other flags are passed through to the server.
 
-mtplx options:
-  tune                  Leading word: run \`mtplx tune\` instead of serving.
-                        Same sandbox, no network; the tuned draft depth
-                        lands in the cache and every later serve uses it.
-  --model SPEC          Local model directory or HF repo of an MTPLX-ready
-                        MLX model (e.g. Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed).
-                        The full repo downloads host-side; the server then
-                        runs with no network at all.
-  --socket              Use a private socket at $STATE_DIR/sockets/mtplx.sock.
-  --host ADDR           TCP address to bind (default 127.0.0.1), or a
-                        UNIX domain socket when ADDR ends in .sock.
-  --port PORT           TCP port to bind (default 8080).
-  All other flags are passed through to \`mtplx serve\` (or \`mtplx tune\`).
-
-pi options:
-  -w, --workspace DIR   Workspace directory (default: current directory)
-  --port PORT           Port of the running server (default 8080)
-  Additional args are passed through to pi.
-
-llm options:
-  --port PORT           Port of the running server (default 8080)
-  All other args are passed through to llm (use its -m to pick a model;
-  the default model is preset to the running server's).
-
 Environment:
   XDG_STATE_HOME     Parent of the per-user dir holding models, caches and
                      each tool's home (default: ~/.local/state)
@@ -257,22 +213,9 @@ Environment:
   SANDBOXED_AI_PROG  Program name shown in this help (set by the Nix wrapper)
   MODEL              Model spec (overridden by --model)
   MMPROJ             Projector spec (overridden by --mmproj)
-  LLAMA_SERVER, LLAMA_BENCH, MLX_SERVER, MLX_VLM_SERVER, MTPLX, PI, LLM, CURL
+  LLAMA_SERVER, LLAMA_BENCH, MLX_SERVER, MLX_VLM_SERVER, CURL
                      Explicit binary paths (fallback: PATH lookup)
-  MTPLX_SESSION_BANK_MAX_BYTES, MTPLX_SESSION_BANK_PER_SESSION_BYTES,
-  MTPLX_SESSION_BANK_MAX_ENTRIES
-                     mtplx session-cache budgets (wrapper defaults:
-                     8G total, 4G per session; the server's auto
-                     formula overcommits RAM on long contexts)
-  MTPLX_POSTCOMMIT_FOREGROUND_GRACE_S
-                     seconds the async KV commit can run before it
-                     yields to a queued request (wrapper default: 120,
-                     so agent loops keep their prompt cache)
-  MTPLX_SESSION_POSTCOMMIT_MODE, MTPLX_POSTCOMMIT_CROSS_SESSION_YIELD
-                     mtplx KV-commit policy overrides, passed through
   NIX_SSL_CERT_FILE  CA bundle granted read-only to the mlx sandbox
-  LLAMA_API_KEY, OPENAI_API_KEY
-                     Client API keys; local servers accept the "dummy" default
 EOF
   exit 1
 }
@@ -371,18 +314,6 @@ resolve_mlx_exec() {
   : "${MLX_WRAPPED_INTERP:=/dev/null}"
 }
 
-# The controlling terminal the client profiles grant read/write/ioctl on.
-# Only this one: the /dev/ttys* nodes are all mode 0620 and owned by the
-# invoking user, so a pattern grant would let a compromised client read
-# input from — and write escape sequences into — every other terminal
-# session open on the machine. Sets TTY_DEV; /dev/null means "not a
-# terminal" (the profile references the param unconditionally and
-# sandbox-exec errors on a never-passed one), which also covers a
-# non-interactive run where there is no ctty to grant.
-resolve_tty() {
-  TTY_DEV="$("$TTY" 2>/dev/null)" && [[ "$TTY_DEV" == /dev/* ]] || TTY_DEV="/dev/null"
-}
-
 # The CA bundle the mlx profile grants read on: huggingface_hub builds an
 # SSL context even in offline mode, and nixpkgs' certifi opens
 # NIX_SSL_CERT_FILE verbatim (/no-cert-file.crt is its "unset" marker). On
@@ -466,14 +397,10 @@ select_net() {
 # spelled out at the call site — keep it that way: the full parameter set of
 # every sandbox must stay auditable where it is used. run.sb imports the
 # selected TOOL_SB, then denies LOG_DIR after all its grants. The -D blocks share a
-# fixed order: COMMON_SB, SERVER_SB/CLIENT_SB, NET_*, PKG_STORE,
+# fixed order: COMMON_SB, SERVER_SB, NET_*, PKG_STORE,
 # DARWIN_USER_*, per-command params, -f, argv.
 
-# The files stdout and stderr point at, when they are regular files. A
-# sandboxed process inherits those descriptors, and Node stats and reopens
-# them while starting up: with the path unreachable it aborts before
-# running any code. Nothing is resolvable through /dev/fd on macOS, so ask
-# lsof, and only when the descriptor is a file at all — a pipe or a
+# Resolve redirected output files for the profile. A pipe or a
 # terminal needs none of this. /dev/null stands in for "not a file", since
 # the profiles reference the parameters unconditionally.
 resolve_stdio() {
@@ -503,14 +430,7 @@ readonly -a ENV_BASE=(PATH TERM TERM_PROGRAM COLORTERM LANG LC_ALL LC_CTYPE TZ N
 # $1, passing through only the variables named in the remaining arguments
 # (unset ones are skipped).
 #
-# The sandboxed process is the one assumed to go rogue, so it must not
-# inherit the caller's environment wholesale: a shell that exports
-# GITHUB_TOKEN, AWS_*, HF_TOKEN or similar would otherwise hand those
-# straight to it — the seatbelt blocks the network, but a client can still
-# write them into its workspace and a server can echo them back over the
-# completion API. An allowlist also drops the interpreter knobs
-# (PYTHONPATH, PYTHONSTARTUP, NODE_OPTIONS, DYLD_*) that would otherwise
-# steer the Python and Node runtimes inside the sandbox.
+# Keep credentials and interpreter overrides out of the server environment.
 sandbox_env() {
   local -n _env="$1"
   shift
@@ -524,69 +444,6 @@ sandbox_env() {
 
 # Canonical form of $1 for comparison, unresolved if it does not exist yet.
 canon() { realpath "$1" 2>/dev/null || printf '%s' "${1%/}"; }
-
-# True when $1 and $2 are the same directory or one contains the other.
-# Both must already be canonical; the trailing slashes stop /foo/bar from
-# looking like it sits inside /foo/ba.
-paths_overlap() {
-  local a="${1%/}/" b="${2%/}/"
-  [[ "$a" == "$b"* || "$b" == "$a"* ]]
-}
-
-# Consume leading -w/--workspace DIR and --port PORT (last wins); sets
-# WORKSPACE, PORT and ARGS (the remaining args, passed through to the
-# wrapped tool). --port retargets both the sandbox's network grant and
-# PI_OPENAI_BASE_URL at a server started on a non-default port — hardcoding
-# 8080 would let the grant and the configured endpoint silently diverge.
-#
-# The workspace is the one path this script takes from the caller, and the
-# agent gets read+write over all of it — so it is canonicalized like every
-# other path (seatbelt matches resolved paths, so a relative or symlinked
-# -w would grant nothing and leave pi running in a directory it cannot
-# touch) and then checked for what it must not be:
-#   /            — read/write over the whole filesystem
-#   $HOME        — and note STATE_DIR lives under it by default, so `cd ~ &&
-#                  … pi` would otherwise hand the agent the model cache,
-#                  the digest sidecars and the .download-complete markers
-#                  that resolve_mlx_model trusts on the next start
-#   an ancestor or descendant of STATE_DIR / MODELS_DIR — same reasoning,
-#                  for a relocated state or models dir
-parse_workspace() {
-  WORKSPACE="$PWD"
-  while :; do
-    case "${1:-}" in
-    -w | --workspace)
-      need_arg "$@"
-      WORKSPACE="$2"
-      shift 2
-      ;;
-    --port)
-      need_arg "$@"
-      [[ "$2" =~ ^[0-9]+$ ]] || die "not a port number: $2"
-      PORT="$2"
-      shift 2
-      ;;
-    *) break ;;
-    esac
-  done
-  ARGS=("$@")
-
-  [[ -d "$WORKSPACE" ]] || die "workspace is not a directory: $WORKSPACE"
-  WORKSPACE="$(realpath "$WORKSPACE")" ||
-    die "cannot resolve workspace: $WORKSPACE"
-
-  [[ "$WORKSPACE" != "/" ]] ||
-    die "refusing to run with / as the workspace — use -w to pick a project directory"
-  [[ "$WORKSPACE" != "$(canon "$HOME")" ]] ||
-    die "refusing to run with your home directory as the workspace — use -w to pick a project directory"
-
-  local guarded name
-  for name in STATE_DIR MODELS_DIR; do
-    guarded="$(canon "${!name}")"
-    ! paths_overlap "$WORKSPACE" "$guarded" ||
-      die "workspace overlaps $name ($guarded): the agent would be able to rewrite the model cache it is served from — use -w to pick a project directory"
-  done
-}
 
 cmd_llama() {
   # Consumes --model/--mmproj/--host and the draft/template flags below;
@@ -947,7 +804,7 @@ cmd_mlx() {
   done
   # Help without a model: run the server's own --help under the normal
   # sandbox with nothing to serve — MODEL_DIR becomes /dev/null, which the
-  # profile can reference but which grants no file (the TTY_DEV/CA_FILE
+  # profile can reference but which grants no file (the CA_FILE
   # convention). With a model, --help still resolves it first and passes
   # through, which the download-integrity e2e test relies on.
   local help_only=""
@@ -978,10 +835,7 @@ cmd_mlx() {
   # The model is fully local and the sandbox denies outbound network anyway;
   # keep huggingface_hub from even trying.
   export HF_HUB_OFFLINE=1
-  # Python auto-imports usercustomize from the user site directory under
-  # $HOME. HOME is ours (above) and outside every client's grants, but the
-  # server holds GPU and model access, so refuse user-site imports outright
-  # rather than rely on the directory staying unwritable.
+  # Do not load Python modules from the writable server home.
   export PYTHONNOUSERSITE=1
 
   # Serve by repo id when the spec is an HF repo: the seeded cache entry
@@ -1087,371 +941,6 @@ cmd_mlx() {
     "$mlx_server" "${server_args[@]}" "${extra_args[@]}"
 }
 
-# MTPLX (github.com/youssofal/MTPLX): MLX server that decodes with the
-# model's own MTP heads. Its profile is mlx-server.sb plus process-fork
-# (see mtplx.sb): `mtplx serve` is a wrapper that spawns the real server
-# as a python child. It differs from cmd_mlx in two more ways:
-#   - the entry point is `mtplx serve`, not a module script;
-#   - the model must be a complete MTPLX-ready repo (MTP weights
-#     included), served by local path after the host-side download.
-# UNIX sockets follow the shared convention (--host *.sock), through the
-# flake's mtplx-unix-socket.patch. An unpatched (brew) mtplx refuses a
-# .sock host loudly — it reads it as a non-localhost bind and demands an
-# API key — so socket mode needs the flake build.
-# Its ~/.mtplx state (config.toml, tuned draft depth) lands under the
-# re-rooted HOME inside the writable cache, so a sandboxed `tune` run
-# feeds every later sandboxed serve.
-cmd_mtplx() {
-  # A leading `tune` word selects `mtplx tune` (draft-depth calibration)
-  # under the same sandbox, minus the network: it talks to nothing, so it
-  # gets the no-network personality like llama-bench. Tuning normally
-  # pins the fans via a helper process; the sandbox denies that spawn, so
-  # timing is a bit noisier — but nothing runs outside the sandbox.
-  local mode=serve
-  if [[ "${1:-}" == tune ]]; then
-    mode=tune
-    shift
-  fi
-  # Consumes --model/--host/--port; everything else passes through.
-  # MODEL is intentionally global: the flag overrides the env var.
-  local -a extra_args=()
-  local socket="" want_help="" host_arg="" tcp_host="" port_arg=""
-  [[ $# -gt 0 || "$mode" == tune ]] || want_help=1
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-    --model)
-      need_arg "$@"
-      MODEL="$2"
-      shift 2
-      ;;
-    --socket)
-      socket="$STATE_DIR/sockets/mtplx.sock"
-      tcp_host=""
-      shift
-      ;;
-    --host | --host=*)
-      # Same as in cmd_llama: .sock means a unix socket, otherwise TCP.
-      host_arg="${1#--host}"
-      host_arg="${host_arg#=}"
-      if [[ -n "$host_arg" ]]; then
-        shift
-      else
-        need_arg "$@"
-        host_arg="$2"
-        shift 2
-      fi
-      if [[ "$host_arg" == *.sock ]]; then
-        socket="$host_arg"
-        tcp_host=""
-      else
-        tcp_host="$host_arg"
-        socket=""
-      fi
-      ;;
-    --port | --port=*)
-      # Consumed rather than passed through, as in cmd_llama.
-      port_arg="${1#--port}"
-      port_arg="${port_arg#=}"
-      if [[ -n "$port_arg" ]]; then
-        shift
-      else
-        need_arg "$@"
-        port_arg="$2"
-        shift 2
-      fi
-      [[ "$port_arg" =~ ^[0-9]+$ ]] || die "not a port number: $port_arg"
-      PORT="$port_arg"
-      ;;
-    -h | --help)
-      # Recorded, not consumed: with a model this passes through to
-      # `mtplx serve --help`; without one it selects help-only mode.
-      want_help=1
-      extra_args+=("$1")
-      shift
-      ;;
-    *)
-      extra_args+=("$1")
-      shift
-      ;;
-    esac
-  done
-  local help_only=""
-  if [[ -z "${MODEL:-}" ]]; then
-    [[ -n "$want_help" ]] || die "no model specified — use --model or set MODEL env var"
-    help_only=1
-  fi
-  # Before the download: a bad --host should not cost a full repo fetch.
-  select_net "$socket"
-  # Tuning binds nothing: swap in the no-network personality. NET_TARGET
-  # stays passed below; net-none.sb consumes no parameters.
-  [[ "$mode" == serve ]] || NET_SB="$PROFILES_DIR/net-none.sb"
-  # The serve wrapper connects to its own listen address: it checks the
-  # port before it starts the server child, and the max-fan watchdog
-  # polls /health. server.sb kills outbound connects, so a TCP serve
-  # imports the self-dial grant (net-self-tcp.sb). Socket mode and tune
-  # make no connect and get net-none.sb. NET_SELF is always passed;
-  # only net-self-tcp.sb consumes it.
-  local net_self_sb="$PROFILES_DIR/net-none.sb"
-  [[ "$mode" == serve && -z "$socket" ]] &&
-    net_self_sb="$PROFILES_DIR/net-self-tcp.sb"
-
-  # An MTPLX model is an MLX repo with the MTP weights baked in, so the
-  # full-repo resolver applies unchanged.
-  local model_dir=/dev/null
-  [[ -n "$help_only" ]] || model_dir="$(resolve_mlx_model "$MODEL")"
-
-  TMPDIR="$TMPDIR/mtplx"
-  CACHE_DIR="$CACHE_DIR/mtplx"
-  mkdir -p "$CACHE_DIR" "$TMPDIR"
-  export TMPDIR
-  # Root ~-relative state (~/.mtplx, HF hub probes) inside the writable
-  # cache, as in cmd_mlx.
-  export HOME="$CACHE_DIR/mtplx-home"
-  export HF_HOME="$HOME/huggingface"
-  mkdir -p "$HF_HOME/hub"
-  # The model is fully local and the sandbox denies outbound network
-  # anyway; keep huggingface_hub from even trying.
-  export HF_HUB_OFFLINE=1
-  # See cmd_mlx: the server holds GPU and model access, so refuse
-  # user-site imports outright.
-  export PYTHONNOUSERSITE=1
-
-  local mtplx_bin pkg_store
-  mtplx_bin="$(resolve_binary "${MTPLX:-}" mtplx MTPLX)"
-  pkg_store="$(pkg_store_for "$mtplx_bin")"
-  # Seed the prebuilt paged-attention extension into the cache slot the
-  # vendored vllm-metal JIT checks (~/.cache/vllm-metal, under the
-  # re-rooted HOME). The nix build compiles it once; the sandbox denies
-  # compilers, so without the seed mtplx falls back to the slower
-  # in-tree kernels. A non-nix install has no share dir: skip, same
-  # fallback. mtplx.sb grants map-exec on exactly this directory.
-  VLLM_METAL_CACHE="$HOME/.cache/vllm-metal"
-  local mtplx_share="${mtplx_bin%/bin/*}/share/vllm-metal"
-  if [[ -d "$mtplx_share" ]]; then
-    mkdir -p "$VLLM_METAL_CACHE"
-    cp -f "$mtplx_share"/_paged_ops-* "$VLLM_METAL_CACHE/"
-    chmod u+w "$VLLM_METAL_CACHE"/_paged_ops-*
-  fi
-  resolve_ca_file
-  resolve_darwin_dirs
-  resolve_stdio
-  # Same entry-point shapes as the mlx servers (script → interpreter,
-  # optionally through a wrapper), so the same walk applies.
-  resolve_mlx_exec "$mtplx_bin"
-
-  local -a server_args=()
-  if [[ -n "$help_only" ]]; then
-    server_args=("$mode" --help)
-    extra_args=()
-  else
-    printf 'Starting sandboxed mtplx %s:\n' "$mode"
-    info "binary:" "$mtplx_bin"
-    info "model:" "$model_dir"
-    if [[ "$mode" == serve ]]; then
-      if [[ -n "$socket" ]]; then
-        info "socket:" "$NET_TARGET"
-      else
-        info "port:" "$PORT"
-      fi
-    fi
-    info "extra:" "${extra_args[*]:-none}"
-    printf '\n'
-
-    # Run by local path: with HF_HUB_OFFLINE and no seeded cache, a
-    # repo id would make the server try (and fail) to resolve it.
-    # Extra args come last so they can override.
-    if [[ "$mode" == tune ]]; then
-      server_args=(tune --model "$model_dir")
-    elif [[ -n "$socket" ]]; then
-      server_args=(serve --model "$model_dir" --port "$PORT" --host "$NET_TARGET")
-    else
-      server_args=(serve --model "$model_dir" --port "$PORT" --host "${tcp_host:-127.0.0.1}")
-    fi
-  fi
-
-  cd "$CACHE_DIR"
-
-  # Give the KV-cache commit more time before it yields. The upstream
-  # limit is 2 s. An agent sends the next request within seconds. The
-  # commit always lost, and the server stored no cache. Each turn then
-  # computed the full history again (~45 min at 150k tokens). With
-  # 120 s the commit can finish. The limit also stops a bad commit at
-  # 120 s. Do not set "inline" mode. That mode held the stream open
-  # for a full recompute, built a second cache, and filled the GPU
-  # memory.
-  : "${MTPLX_POSTCOMMIT_FOREGROUND_GRACE_S:=120}"
-
-  # Cap the KV-cache store. The server's auto formula takes half of
-  # (RAM - weights). It ignores the live cache, which grows with the
-  # context, the 6G MLX allocator cache, and transient copies. On a
-  # 64 GB Mac with a 184k-token session, the auto value caused a GPU
-  # out-of-memory stop. With a 4G per-session cap, a large session
-  # keeps a no-copy reference instead of a stored copy. Small
-  # sessions still get full stored copies.
-  : "${MTPLX_SESSION_BANK_MAX_BYTES:=8G}"
-  : "${MTPLX_SESSION_BANK_PER_SESSION_BYTES:=4G}"
-
-  # The MTPLX_SESSION_BANK_* and MTPLX_*POSTCOMMIT* overrides pass
-  # through on purpose. They carry sizes and policy words, not
-  # credentials. Users turn these knobs; the server prints the
-  # override names.
-  local -a sbx_env
-  sandbox_env sbx_env HOME TMPDIR HF_HOME HF_HUB_OFFLINE PYTHONNOUSERSITE NIX_SSL_CERT_FILE \
-    MTPLX_SESSION_BANK_MAX_BYTES MTPLX_SESSION_BANK_PER_SESSION_BYTES MTPLX_SESSION_BANK_MAX_ENTRIES \
-    MTPLX_SESSION_POSTCOMMIT_MODE MTPLX_POSTCOMMIT_FOREGROUND_GRACE_S MTPLX_POSTCOMMIT_CROSS_SESSION_YIELD
-  exec "${sbx_env[@]}" "$SANDBOX_EXEC" \
-    -D COMMON_SB="$PROFILES_DIR/common.sb" \
-    -D SERVER_SB="$PROFILES_DIR/server.sb" \
-    -D NET_SB="$NET_SB" \
-    -D NET_TARGET="$NET_TARGET" \
-    -D NET_SELF_SB="$net_self_sb" \
-    -D NET_SELF="localhost:$PORT" \
-    -D PKG_STORE="$pkg_store" \
-    -D HOME_DIR="$HOME_DIR" \
-    -D HOME_PARENT="$HOME_PARENT" \
-    -D STDOUT_PATH="$STDOUT_PATH" \
-    -D STDERR_PATH="$STDERR_PATH" \
-    -D DARWIN_USER_TEMP_DIR="$DARWIN_USER_TEMP_DIR" \
-    -D DARWIN_METAL_CACHE="$DARWIN_METAL_CACHE" \
-    -D DARWIN_METALFE_CACHE="$DARWIN_METALFE_CACHE" \
-    -D CA_FILE="$CA_FILE" \
-    -D MLX_SERVER="$mtplx_bin" \
-    -D MLX_INTERP="$MLX_INTERP" \
-    -D MLX_WRAPPED="$MLX_WRAPPED" \
-    -D MLX_WRAPPED_INTERP="$MLX_WRAPPED_INTERP" \
-    -D MODEL_DIR="$model_dir" \
-    -D CACHE_DIR="$CACHE_DIR" \
-    -D VLLM_METAL_CACHE="$VLLM_METAL_CACHE" \
-    -D TMPDIR="$TMPDIR" \
-    -D TOOL_SB="$PROFILES_DIR/mtplx.sb" \
-    -D LOG_DIR="$(canon "$STATE_DIR")/logs" \
-    -f "$PROFILES_DIR/run.sb" \
-    "$mtplx_bin" "${server_args[@]}" "${extra_args[@]}"
-}
-
-cmd_pi() {
-  parse_workspace "$@"
-
-  # pi keeps its state under ~/.pi, so root HOME inside the project dir to
-  # keep writable state local (and out of the read-only store / real HOME).
-  local pi_home="$STATE_DIR/pi"
-  TMPDIR="$TMPDIR/pi"
-  mkdir -p "$pi_home" "$TMPDIR"
-  export HOME="$pi_home"
-  export TMPDIR
-
-  export PI_OPENAI_BASE_URL="http://127.0.0.1:$PORT/v1"
-  export PI_OPENAI_API_KEY="${LLAMA_API_KEY:-dummy}"
-
-  # pi probes tmux keyboard setup by spawning `tmux`; the sandbox denies the
-  # exec and the spawn throws synchronously, crashing pi on startup. The
-  # probe is gated on $TMUX, so hide it.
-  unset TMUX
-  # Read-only store install behind a network-restricted sandbox: skip pi's
-  # startup network ops (self-update / version check / tool fetch), which
-  # can only fail here. Does not affect the plugin's model discovery, which
-  # talks to PI_OPENAI_BASE_URL independently of this flag.
-  export PI_OFFLINE=1
-
-  local pi_bin pkg_store
-  pi_bin="$(resolve_binary "${PI:-}" pi PI)"
-  pkg_store="$(pkg_store_for "$pi_bin")"
-  resolve_tty
-  resolve_stdio
-
-  printf 'Starting sandboxed pi:\n'
-  info "binary:" "$pi_bin"
-  info "server:" "$PI_OPENAI_BASE_URL"
-  info "workspace:" "$WORKSPACE"
-  printf '\n'
-
-  # Node-based TUIs open many fds; raise the limit to the macOS maximum.
-  ulimit -n 2147483646
-
-  cd "$WORKSPACE"
-
-  local -a sbx_env
-  sandbox_env sbx_env HOME TMPDIR PI_OPENAI_BASE_URL PI_OPENAI_API_KEY PI_OFFLINE
-  exec "${sbx_env[@]}" "$SANDBOX_EXEC" \
-    -D COMMON_SB="$PROFILES_DIR/common.sb" \
-    -D CLIENT_SB="$PROFILES_DIR/client.sb" \
-    -D PKG_STORE="$pkg_store" \
-    -D HOME_DIR="$HOME_DIR" \
-    -D HOME_PARENT="$HOME_PARENT" \
-    -D STDOUT_PATH="$STDOUT_PATH" \
-    -D STDERR_PATH="$STDERR_PATH" \
-    -D WORKSPACE="$WORKSPACE" \
-    -D PI_DIR="$pi_home" \
-    -D TTY_DEV="$TTY_DEV" \
-    -D TMPDIR="$TMPDIR" \
-    -D NET_ADDR="localhost:$PORT" \
-    -D TOOL_SB="$PROFILES_DIR/pi.sb" \
-    -D LOG_DIR="$(canon "$STATE_DIR")/logs" \
-    -f "$PROFILES_DIR/run.sb" \
-    "$pi_bin" "${ARGS[@]}"
-}
-
-cmd_llm() {
-  # Leading --port, as in parse_workspace: the network grant below must
-  # name the port the server actually serves.
-  while [[ "${1:-}" == "--port" ]]; do
-    need_arg "$@"
-    [[ "$2" =~ ^[0-9]+$ ]] || die "not a port number: $2"
-    PORT="$2"
-    shift 2
-  done
-
-  export LLM_USER_PATH="$STATE_DIR/llm"
-  export OPENAI_API_KEY="${OPENAI_API_KEY:-dummy}"
-  # Root ~-relative lookups inside llm's own state dir: the real HOME is
-  # not granted, and under the env allowlist below nothing else defines it.
-  export HOME="$LLM_USER_PATH"
-  TMPDIR="$TMPDIR/llm"
-  mkdir -p "$LLM_USER_PATH" "$TMPDIR"
-  export TMPDIR
-
-  # Preset the default model; llm itself handles -m to pick another. The
-  # llm-llama-server plugin hardcodes port 8080, so a non-default --port
-  # is served through an extra-openai-models.yaml entry instead, under an
-  # id that cannot collide with the plugin's. The yaml is removed on the
-  # default port so a stale entry never lingers.
-  if [[ "$PORT" == 8080 ]]; then
-    rm -f "$LLM_USER_PATH/extra-openai-models.yaml"
-    printf 'llama-server\n' >"$LLM_USER_PATH/default_model.txt"
-  else
-    printf -- '- model_id: llama-server-%s\n  model_name: llama-server\n  api_base: http://localhost:%s/v1\n' \
-      "$PORT" "$PORT" >"$LLM_USER_PATH/extra-openai-models.yaml"
-    printf 'llama-server-%s\n' "$PORT" >"$LLM_USER_PATH/default_model.txt"
-  fi
-
-  local llm_bin pkg_store
-  llm_bin="$(resolve_binary "${LLM:-}" llm LLM)"
-  pkg_store="$(pkg_store_for "$llm_bin")"
-  resolve_tty
-  resolve_stdio
-
-  cd "$LLM_USER_PATH"
-
-  local -a sbx_env
-  sandbox_env sbx_env HOME TMPDIR LLM_USER_PATH OPENAI_API_KEY
-  exec "${sbx_env[@]}" "$SANDBOX_EXEC" \
-    -D COMMON_SB="$PROFILES_DIR/common.sb" \
-    -D CLIENT_SB="$PROFILES_DIR/client.sb" \
-    -D PKG_STORE="$pkg_store" \
-    -D HOME_DIR="$HOME_DIR" \
-    -D HOME_PARENT="$HOME_PARENT" \
-    -D STDOUT_PATH="$STDOUT_PATH" \
-    -D STDERR_PATH="$STDERR_PATH" \
-    -D LLM_USER_PATH="$LLM_USER_PATH" \
-    -D TMPDIR="$TMPDIR" \
-    -D TTY_DEV="$TTY_DEV" \
-    -D NET_ADDR="localhost:$PORT" \
-    -D TOOL_SB="$PROFILES_DIR/llm.sb" \
-    -D LOG_DIR="$(canon "$STATE_DIR")/logs" \
-    -f "$PROFILES_DIR/run.sb" \
-    "$llm_bin" "$@"
-}
-
 # ── Main ──────────────────────────────────────────────────
 [[ $# -ge 1 ]] || usage
 
@@ -1465,7 +954,7 @@ fi
 cmd="$1"
 shift
 case "$cmd" in
-llama-server | llama-bench | mlx-server | mtplx | pi | llm)
+llama-server | llama-bench | mlx-server)
   private_state_dir
   if ((log_enabled)); then start_logging "$cmd"; fi
   ;;
@@ -1474,9 +963,6 @@ case "$cmd" in
 llama-server) cmd_llama "$@" ;;
 llama-bench) cmd_bench "$@" ;;
 mlx-server) cmd_mlx "$@" ;;
-mtplx) cmd_mtplx "$@" ;;
-pi) cmd_pi "$@" ;;
-llm) cmd_llm "$@" ;;
 -h | --help | help) usage ;;
 *) die "unknown command: $cmd" ;;
 esac

@@ -2,8 +2,7 @@
 # Decode benchmark against one running server. Start the server with
 # the flags under test, then run this script. It sends the same
 # request three times and prints the server's timing numbers. Compare
-# the lines between server configurations. It works for llama-server
-# and for mtplx.
+# the lines between server configurations. Use llama-server.
 # Notes: the prefill number is valid on run 1 only; later runs can
 # hit the prompt cache. The decode number is valid on every run.
 # Usage: tests/decode-bench.sh [socket-path] [label]
@@ -36,16 +35,9 @@ for i in 1 2 3; do
 import json, sys
 d = json.load(open(sys.argv[1]))
 label, run = sys.argv[2], sys.argv[3]
-t = d.get("timings") or {}
-if t:
-    # llama-server reports its own timings in the response.
-    print(f"{label} run {run}: "
-          f"prefill {float(t.get('prompt_per_second') or 0):.1f} tok/s, "
-          f"decode {float(t.get('predicted_per_second') or 0):.1f} tok/s")
-else:
-    # mtplx embeds its stats under mtplx_stats.
-    s = d.get("mtplx_stats") or {}
-    s = s.get("latest") or s
-    print(f"{label} run {run}: decode {s.get('tok_s', 'n/a')} tok/s (mtplx)")
+t = d["timings"]
+print(f"{label} run {run}: "
+      f"prefill {float(t.get('prompt_per_second') or 0):.1f} tok/s, "
+      f"decode {float(t.get('predicted_per_second') or 0):.1f} tok/s")
 EOF
 done

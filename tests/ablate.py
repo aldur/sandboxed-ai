@@ -35,13 +35,10 @@ MLX = os.environ.get("TEST_MLX_MODEL", "mlx-community/SmolLM-135M-Instruct-4bit"
 # "still works". Every profile is exercised through each tool that imports
 # it; a grant is only droppable if none of them needs it.
 COVERAGE = {
-    "common.sb": ["llama", "vision", "mlx", "shell", "pi", "tui", "llm"],
+    "common.sb": ["llama", "vision", "mlx"],
     "server.sb": ["llama", "vision", "mlx"],
-    "client.sb": ["shell", "pi", "tui", "llm"],
     "llama-server.sb": ["llama", "vision"],
     "mlx-server.sb": ["mlx"],
-    "pi.sb": ["shell", "pi", "tui"],
-    "llm.sb": ["llm"],
     "net-tcp.sb": ["llama", "mlx"],
     "net-unix.sb": ["llama_sock"],
 }
@@ -107,10 +104,9 @@ def prepare(profile_name, new_text):
         shutil.copy(os.path.join(PROFILES, f), os.path.join(RUN, "profiles", f))
     with open(os.path.join(RUN, "profiles", profile_name), "w") as fh:
         fh.write(new_text)
-    link = os.path.join(RUN, "sandbox.sh")
-    if not os.path.exists(link):
-        os.symlink(os.path.join(ROOT, "sandbox.sh"), link)
-    return link
+    for name in ("sandbox.sh", "hf.sh", "logging.sh"):
+        os.symlink(os.path.join(ROOT, name), os.path.join(RUN, name))
+    return os.path.join(RUN, "sandbox.sh")
 
 
 def http_ok(url, timeout=1.5):
@@ -276,38 +272,6 @@ def t_vision(sandbox):
     )
 
 
-def t_shell(sandbox):
-    """The agent running a shell command — pi's bash tool, which `pi -p`
-    with a 135M model will not reliably trigger, so exercise it directly
-    under the same profile."""
-    ws = os.path.join(RUN, "ws")
-    os.makedirs(ws, exist_ok=True)
-    state = os.path.expanduser("~/.local/state/sandboxed-ai")
-    os.makedirs(os.path.join(state, "tmp", "pi"), exist_ok=True)
-    r = subprocess.run(
-        [
-            "/usr/bin/sandbox-exec",
-            "-D", "COMMON_SB=%s/profiles/common.sb" % RUN,
-            "-D", "CLIENT_SB=%s/profiles/client.sb" % RUN,
-            "-D", "PKG_STORE=/nix",
-            "-D", "HOME_DIR=%s" % os.path.expanduser("~"),
-            "-D", "HOME_PARENT=%s" % os.path.dirname(os.path.expanduser("~")),
-            "-D", "STDOUT_PATH=/dev/null",
-            "-D", "STDERR_PATH=/dev/null",
-            "-D", "WORKSPACE=%s" % ws,
-            "-D", "PI_DIR=%s/pi" % state,
-            "-D", "TMPDIR=%s/tmp/pi" % state,
-            "-D", "TTY_DEV=/dev/null",
-            "-D", "NET_ADDR=localhost:%d" % PORT,
-            "-f", "%s/profiles/pi.sb" % RUN,
-            "/bin/sh", "-c", "/usr/bin/env true && echo shell-ok",
-        ],
-        capture_output=True,
-        timeout=60,
-    )
-    return b"shell-ok" in r.stdout
-
-
 def t_llama_sock(sandbox):
     sock = os.path.expanduser("~/.ablate.sock")
     try:
@@ -322,7 +286,7 @@ def t_llama_sock(sandbox):
         start_new_session=True,
     )
     try:
-        import http.client, socket
+        import socket
 
         deadline = time.time() + 75
         while time.time() < deadline:
@@ -344,128 +308,18 @@ def t_llama_sock(sandbox):
         stop(p)
 
 
-def t_pi(sandbox):
-    ws = os.path.join(RUN, "ws")
-    os.makedirs(ws, exist_ok=True)
-    try:
-        r = subprocess.run(
-            [sandbox, "pi", "-w", ws, "-p", "Say OK"],
-            capture_output=True,
-            timeout=180,
-        )
-        return r.returncode == 0 and bool(r.stdout.strip())
-    except subprocess.TimeoutExpired:
-        return False
-
-
-def t_tui(sandbox):
-    """Full TUI on a pty: raw mode, rendering, keystroke."""
-    import pty, select
-
-    ws = os.path.join(RUN, "tui")
-    os.makedirs(ws, exist_ok=True)
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.environ["TERM"] = "xterm-256color"
-        try:
-            os.execv(sandbox, [sandbox, "pi", "-w", ws])
-        finally:
-            os._exit(127)
-    out, deadline, sent = b"", time.time() + 30, False
-    while time.time() < deadline:
-        r, _, _ = select.select([fd], [], [], 1)
-        if r:
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            out += chunk
-        if not sent and len(out) > 200:
-            time.sleep(2)
-            os.write(fd, b"hello\r")
-            time.sleep(3)
-            os.write(fd, b"\x03\x03")
-            sent = True
-    try:
-        os.kill(pid, 9)
-    except ProcessLookupError:
-        pass
-    os.waitpid(pid, 0)
-    os.close(fd)
-    text = out.decode(errors="replace")
-    ansi = len(re.findall(r"\x1b\[[0-9;?]*[a-zA-Z]", text))
-    rawmode = bool(re.search(r"\x1b\[\?(1049|1006|25)", text))
-    denied = "not permitted" in text or "EPERM" in text
-    return ansi > 50 and rawmode and not denied
-
-
-def t_llm(sandbox):
-    try:
-        r = subprocess.run([sandbox, "llm", "Say OK"], capture_output=True, timeout=180)
-        return r.returncode == 0 and bool(r.stdout.strip())
-    except subprocess.TimeoutExpired:
-        return False
-
-
 TESTS = {
     "llama": t_llama,
     "vision": t_vision,
-    "shell": t_shell,
     "mlx": t_mlx,
     "llama_sock": t_llama_sock,
-    "pi": t_pi,
-    "tui": t_tui,
-    "llm": t_llm,
 }
-# Client tests need a server; it runs from the pristine repo, so a variant
-# never breaks the peer it is talking to.
-NEEDS_SERVER = {"pi", "tui", "llm"}
-# t_shell needs no peer server, but must not fight for the port either.
-
-
-PRISTINE = [None]  # the peer server for client tests, from the unmodified repo
-
-
-def ensure_pristine():
-    if PRISTINE[0] is not None and PRISTINE[0].poll() is None:
-        if http_ok("http://127.0.0.1:%d/health" % PORT):
-            return True
-        stop(PRISTINE[0])
-    log = open(os.path.join(RUN, "pristine.log"), "w")
-    PRISTINE[0] = subprocess.Popen(
-        [os.path.join(ROOT, "sandbox.sh"), "llama-server", "--model", GGUF],
-        stdout=log,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    for _ in range(75):
-        if http_ok("http://127.0.0.1:%d/health" % PORT):
-            return True
-        time.sleep(1)
-    return False
-
-
-def stop_pristine():
-    if PRISTINE[0] is not None:
-        stop(PRISTINE[0])
-        PRISTINE[0] = None
 
 
 def check(sandbox, tests):
-    """Run the coverage set; server tests first (they need the port free)."""
-    for t in [x for x in tests if x not in NEEDS_SERVER]:
-        stop_pristine()
-        if not TESTS[t](sandbox):
-            return t
-    client_tests = [x for x in tests if x in NEEDS_SERVER]
-    if client_tests:
-        if not ensure_pristine():
-            return "peer server would not start"
-        for t in client_tests:
-            if not TESTS[t](sandbox):
-                return t
+    for name in tests:
+        if not TESTS[name](sandbox):
+            return name
     return None
 
 
@@ -555,7 +409,6 @@ def main():
         with open(out, "w") as fh:
             fh.write(current)
         print("  → minimized profile written to %s" % out, flush=True)
-    stop_pristine()
 
     print("\n\n==== REMOVED ====")
     for name, label in summary:
