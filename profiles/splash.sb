@@ -12,6 +12,13 @@
   (literal (param "SPLASH_ENGINE")))
 (allow signal (target children))
 
+;; Splash resolves each parent of its executable before startup.
+(if (param "SPLASH_NIX_PACKAGE")
+  (allow file-read-metadata
+    (literal "/nix")
+    (literal "/nix/store")
+    (literal (param "SPLASH_NIX_PACKAGE"))))
+
 (allow sysctl-read
   (sysctl-name "kern.osproductversion")
   (sysctl-name "kern.osversion")
@@ -27,3 +34,17 @@
 
 ;; Return EPERM when the launcher probes the port before it listens.
 (deny network-outbound)
+
+;; Only the final Splash launch can request the Neural Engine.
+(if (param "DARWIN_ANE_CACHE")
+  (begin
+    (allow mach-lookup (global-name "com.apple.appleneuralengine"))
+    (allow iokit-open
+      (iokit-user-client-class "H1xANELoadBalancerDirectPathClient"))
+    ;; Splash writes a new file, then renames it into place.
+    (allow file-read-data file-write-create file-write-unlink
+      (subpath (param "DARWIN_ANE_CACHE")))
+    (allow file-issue-extension
+      (require-all
+        (extension-class "com.apple.app-sandbox.read")
+        (subpath (param "DARWIN_ANE_CACHE"))))))

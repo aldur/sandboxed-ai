@@ -213,6 +213,7 @@ splash options:
   --socket              Use a private socket at $STATE_DIR/sockets/splash.sock.
   --host ADDR           TCP address (default 127.0.0.1) or path ending in .sock.
   --port PORT           TCP port (default 8080).
+  --enable-ane          Let Splash use the Neural Engine for dense prefill.
   Other options go to splash serve.
 
 Environment:
@@ -264,24 +265,15 @@ pkg_store_for() {
   esac
 }
 
-# The per-user temp/cache dirs Apple frameworks (Metal, CoreFoundation)
-# reach via confstr(_CS_DARWIN_USER_TEMP_DIR / _CS_DARWIN_USER_CACHE_DIR);
-# TMPDIR cannot redirect them. common.sb grants exactly these two, keeping
-# the rest of /private/var/folders — every other app's temp/cache state —
-# out of reach. getconf prints them /var-prefixed with a trailing slash;
-# seatbelt matches resolved paths, so realpath both resolves the /var
-# symlink and normalizes the path. Sets DARWIN_USER_TEMP_DIR and
-# DARWIN_USER_CACHE_DIR.
+# TMPDIR does not redirect the directories that Apple frameworks get from confstr.
 resolve_darwin_dirs() {
   DARWIN_USER_TEMP_DIR="$(realpath "$("$GETCONF" DARWIN_USER_TEMP_DIR)" 2>/dev/null)" ||
     die "cannot resolve DARWIN_USER_TEMP_DIR"
   local cache
   cache="$(realpath "$("$GETCONF" DARWIN_USER_CACHE_DIR)" 2>/dev/null)" ||
     die "cannot resolve DARWIN_USER_CACHE_DIR"
-  # Only Metal's own namespaces are granted, not the whole cache: the other
-  # ~200 directories there belong to unrelated applications. Created here
-  # because the servers get no write access to the parent, so they could not
-  # create them on a machine that has never run a Metal program.
+  # Keep the parent cache directory outside the server's write grants.
+  DARWIN_ANE_CACHE="$cache/splash-ane"
   DARWIN_METAL_CACHE="$cache/com.apple.metal"
   DARWIN_METALFE_CACHE="$cache/com.apple.metalfe"
   mkdir -p "$DARWIN_METAL_CACHE" "$DARWIN_METALFE_CACHE"
@@ -815,6 +807,9 @@ splash_profile() {
     -D TOOL_SB="$PROFILES_DIR/splash.sb"
     -D LOG_DIR="$(canon "$STATE_DIR")/logs"
   )
+  if [[ "$root" == /nix/store/*/libexec ]]; then
+    profile+=(-D SPLASH_NIX_PACKAGE="${root%/libexec}")
+  fi
 }
 
 cmd_splash() {
@@ -853,10 +848,14 @@ cmd_splash() {
         die "invalid Splash draft repository. Use --draft-model."
     fi
     draft_dir="$(resolve_mlx_model "$draft")"
-    # The sandbox grants Metal access only. Do not initialize the Neural Engine.
-    args=(serve --offline --disable-ane --allow-idle-sleep --model "$id" --model-dir "$target"
+    args=(serve --offline --allow-idle-sleep --model "$id" --model-dir "$target"
       --draft-model "$draft_dir" --host "$host" --port "$PORT"
       --served-model-name "$alias" --announce-served-name)
+    if [[ "$ane" == --enable-ane ]]; then
+      profile+=(-D DARWIN_ANE_CACHE="$DARWIN_ANE_CACHE")
+    else
+      args+=(--disable-ane)
+    fi
     if [[ -n "${MMPROJ:-}" ]]; then
       projector="$(resolve_model "$MMPROJ" mmproj)"
       projector="$(realpath "$projector")"
@@ -881,7 +880,7 @@ cmd_python_server() {
   # Resolve the shared MLX and Splash listener options before downloads.
   # MODEL is intentionally global: the flag overrides the env var.
   local -a extra_args=()
-  local socket="" want_help="" host_arg="" tcp_host="" port_arg="" draft=""
+  local socket="" want_help="" host_arg="" tcp_host="" port_arg="" draft="" ane=""
   if [[ "$cmd" == splash && "${1:-}" == serve ]]; then shift; fi
   [[ $# -gt 0 || -n "${MODEL:-}" ]] || want_help=1
   while [[ $# -gt 0 ]]; do
@@ -891,6 +890,11 @@ cmd_python_server() {
       continue
       ;;
     splash:--model-dir | splash:--model-dir=*) die "use --model for local Splash weights" ;;
+    splash:--enable-ane | splash:--disable-ane)
+      [[ -z "$ane" || "$ane" == "$1" ]] || die "choose either --enable-ane or --disable-ane"
+      ane="$1"
+      shift
+      ;;
     splash:--draft-model)
       need_arg "$@"
       draft="$2"

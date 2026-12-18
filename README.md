@@ -55,12 +55,12 @@ brew install mlx-lm
 
 ### Splash
 
-Use an M3 or later with macOS 26.4 or later. The sandbox uses Metal and
-disables the Neural Engine.
+Use an M3 or later with macOS 26.4 or later. Add `--enable-ane` to let Splash
+use the Neural Engine for long prompts on supported dense models.
 
 ```bash
 nix develop .#splash
-sandboxed-ai splash --socket --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
+sandboxed-ai splash --socket --enable-ane --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
 ```
 
 Splash selects the DFlash2 draft from the target metadata. Use
@@ -172,6 +172,7 @@ splash options:
   --socket              Use a private socket at $STATE_DIR/sockets/splash.sock.
   --host ADDR           TCP address (default 127.0.0.1) or path ending in .sock.
   --port PORT           TCP port (default 8080).
+  --enable-ane          Let Splash use the Neural Engine for dense prefill.
   Other options go to splash serve.
 
 Environment:
