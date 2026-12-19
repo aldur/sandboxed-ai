@@ -66,6 +66,27 @@
             }
           );
 
+      splash = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
+        pname = "splash";
+        version = "1.8.2";
+        src = pkgs.fetchurl {
+          url = "https://github.com/incoai/splash/releases/download/${finalAttrs.version}/splash-${finalAttrs.version}-arm64-macos26.tar.gz";
+          hash = "sha256-jEyfqDzsSuvq6jpOKi05O4xHtyBRHM1RpWMAiqxQ7L0=";
+        };
+        # Keep the signed Python runtime and Metal libraries intact.
+        dontFixup = true;
+        dontBuild = true;
+        installPhase = ''
+          mkdir -p "$out/bin"
+          cp -R . "$out/libexec"
+          cat > "$out/bin/splash" <<EOF
+          #!${pkgs.runtimeShell}
+          exec "$out/libexec/python/bin/python3" -I -B -u "$out/libexec/install/launcher.py" "\$@"
+          EOF
+          chmod +x "$out/bin/splash"
+        '';
+      });
+
       # MLX equivalent of llama-server: `mlx_lm.server` (ml-explore/mlx-lm)
       # speaks the same OpenAI-compatible HTTP API (/v1/chat/completions,
       # /v1/models, /health) on localhost.
@@ -233,6 +254,7 @@
         llama-cpp
         mlx-lm
         mlx-vlm
+        splash
       ];
 
       mkDevShell = engines: pkgs.mkShell { packages = [ (mkSandboxedAi engines) ]; };
@@ -243,6 +265,7 @@
           llama-cpp
           mlx-lm
           mlx-vlm
+          splash
           sandboxed-ai
           ;
         default = sandboxed-ai;
@@ -252,6 +275,7 @@
       # The e2e shell includes all engines and the test tools.
       devShells.${system} = {
         default = mkDevShell [ llama-cpp ];
+        splash = mkDevShell [ splash ];
         mlx-lm = mkDevShell [ mlx-lm ];
         mlx-vlm = mkDevShell [
           mlx-lm

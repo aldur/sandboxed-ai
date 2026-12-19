@@ -11,6 +11,7 @@
 # Subcommand → seatbelt profile (all import common.sb; the servers also
 # import net-tcp.sb or net-unix.sb, chosen by a .sock --host):
 #   llama-server → llama-server.sb    mlx-server → mlx-server.sb
+#   splash → splash.sb
 #
 # sandbox-exec -D values are literal strings consumed by (param ...) in the
 # profiles — they parameterize path/address filters, never profile code.
@@ -23,7 +24,7 @@ set -euo pipefail
     printf 'error: bash >= 4.4 required (found %s)\n' "$BASH_VERSION" >&2
     exit 1
   }
-SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROFILES_DIR="$SCRIPT_DIR/profiles"
 
 # Program name shown in usage/messages. The Nix wrapper sets SANDBOXED_AI_PROG
@@ -165,6 +166,7 @@ Commands:
   llama-server  Start the llama-server (sandboxed)
   llama-bench   Run llama-bench (sandboxed, no network)
   mlx-server    Start mlx_lm.server (sandboxed)
+  splash        Start Splash (sandboxed)
 
 llama-server options:
   --model SPEC          Local path, HF file (org/repo:file.gguf), or
@@ -204,6 +206,16 @@ mlx-server options:
   --port PORT           TCP port to bind (default 8080).
   All other flags are passed through to the server.
 
+splash options:
+  --model SPEC          GGUF file, HF repo:QUANT, MLX directory, or MLX repo.
+  --draft-model SPEC    Local DFlash2 directory or HF repo (default from metadata).
+  --mmproj SPEC         Local GGUF projector or HF repo:file.
+  --socket              Use a private socket at $STATE_DIR/sockets/splash.sock.
+  --host ADDR           TCP address (default 127.0.0.1) or path ending in .sock.
+  --port PORT           TCP port (default 8080).
+  --enable-ane          Let Splash use the Neural Engine for dense prefill.
+  Other options go to splash serve.
+
 Environment:
   XDG_STATE_HOME     Parent of the per-user dir holding models, caches and
                      each tool's home (default: ~/.local/state)
@@ -213,7 +225,7 @@ Environment:
   SANDBOXED_AI_PROG  Program name shown in this help (set by the Nix wrapper)
   MODEL              Model spec (overridden by --model)
   MMPROJ             Projector spec (overridden by --mmproj)
-  LLAMA_SERVER, LLAMA_BENCH, MLX_SERVER, MLX_VLM_SERVER, CURL
+  LLAMA_SERVER, LLAMA_BENCH, MLX_SERVER, MLX_VLM_SERVER, SPLASH, CURL
                      Explicit binary paths (fallback: PATH lookup)
   NIX_SSL_CERT_FILE  CA bundle granted read-only to the mlx sandbox
 EOF
@@ -253,24 +265,15 @@ pkg_store_for() {
   esac
 }
 
-# The per-user temp/cache dirs Apple frameworks (Metal, CoreFoundation)
-# reach via confstr(_CS_DARWIN_USER_TEMP_DIR / _CS_DARWIN_USER_CACHE_DIR);
-# TMPDIR cannot redirect them. common.sb grants exactly these two, keeping
-# the rest of /private/var/folders — every other app's temp/cache state —
-# out of reach. getconf prints them /var-prefixed with a trailing slash;
-# seatbelt matches resolved paths, so realpath both resolves the /var
-# symlink and normalizes the path. Sets DARWIN_USER_TEMP_DIR and
-# DARWIN_USER_CACHE_DIR.
+# TMPDIR does not redirect the directories that Apple frameworks get from confstr.
 resolve_darwin_dirs() {
   DARWIN_USER_TEMP_DIR="$(realpath "$("$GETCONF" DARWIN_USER_TEMP_DIR)" 2>/dev/null)" ||
     die "cannot resolve DARWIN_USER_TEMP_DIR"
   local cache
   cache="$(realpath "$("$GETCONF" DARWIN_USER_CACHE_DIR)" 2>/dev/null)" ||
     die "cannot resolve DARWIN_USER_CACHE_DIR"
-  # Only Metal's own namespaces are granted, not the whole cache: the other
-  # ~200 directories there belong to unrelated applications. Created here
-  # because the servers get no write access to the parent, so they could not
-  # create them on a machine that has never run a Metal program.
+  # Keep the parent cache directory outside the server's write grants.
+  DARWIN_ANE_CACHE="$cache/splash-ane"
   DARWIN_METAL_CACHE="$cache/com.apple.metal"
   DARWIN_METALFE_CACHE="$cache/com.apple.metalfe"
   mkdir -p "$DARWIN_METAL_CACHE" "$DARWIN_METALFE_CACHE"
@@ -738,25 +741,181 @@ cmd_bench() {
     "$llama_bench" "${bench_args[@]}" "${extra_args[@]}"
 }
 
-cmd_mlx() {
-  # Consumes --model/--host; everything else passes through.
+# Use the same target inspection as Splash's offline launcher.
+splash_draft() {
+  "${profile[@]}" -D MODEL_DIR="$model_dir" -D DRAFT_DIR=/dev/null -D MMPROJ=/dev/null \
+    -f "$PROFILES_DIR/run.sb" "$python" -I -B - "$root" "$target" <<'PYTHON'
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from install import local
+
+try:
+    with tempfile.TemporaryDirectory() as scratch, redirect_stdout(sys.stderr):
+        _, target = local._inspect(
+            Path(sys.argv[2]), mmproj=None, language_only=True, scratch=Path(scratch)
+        )
+except local.ModelError as error:
+    sys.exit(str(error))
+print(target.family.draft_repo)
+PYTHON
+}
+
+# Set the executable paths and Seatbelt arguments for the launcher and probes.
+splash_profile() {
+  local bin lock=/dev/null
+  bin="$(resolve_binary "${SPLASH:-}" splash SPLASH)"
+  pkg_store_for "$bin" >/dev/null
+  root="${bin%/bin/splash}/libexec"
+  host="${tcp_host:-127.0.0.1}"
+  [[ -f "$root/release.json" && -x "$root/engine/splash" && -f "$root/install/launcher.py" ]] ||
+    die "expected a packaged Splash CLI at $root. Use nix develop .#splash."
+  python="$(realpath "$root/python/bin/python3")"
+  if [[ -n "$socket" ]]; then
+    (LC_ALL=C; ((${#NET_TARGET} <= 103))) || die "socket path exceeds 103 bytes: $NET_TARGET"
+    host="unix:$NET_TARGET"
+    lock="$NET_TARGET.lock"
+  fi
+
+  local -a sbx_env
+  CACHE_DIR="$CACHE_DIR/splash"
+  export HOME="$CACHE_DIR" TMPDIR="$CACHE_DIR/tmp"
+  mkdir -p "$TMPDIR"
+  resolve_darwin_dirs
+  resolve_stdio
+  sandbox_env sbx_env HOME TMPDIR
+  profile=("${sbx_env[@]}" "$SANDBOX_EXEC"
+    -D COMMON_SB="$PROFILES_DIR/common.sb"
+    -D SERVER_SB="$PROFILES_DIR/server.sb"
+    -D NET_SB="$NET_SB"
+    -D NET_TARGET="$NET_TARGET"
+    -D SOCKET_LOCK="$lock"
+    -D PKG_STORE="$root"
+    -D HOME_DIR="$HOME_DIR"
+    -D HOME_PARENT="$HOME_PARENT"
+    -D STDOUT_PATH="$STDOUT_PATH"
+    -D STDERR_PATH="$STDERR_PATH"
+    -D DARWIN_USER_TEMP_DIR="$DARWIN_USER_TEMP_DIR"
+    -D DARWIN_METAL_CACHE="$DARWIN_METAL_CACHE"
+    -D DARWIN_METALFE_CACHE="$DARWIN_METALFE_CACHE"
+    -D SPLASH_PYTHON="$python"
+    -D SPLASH_ENGINE="$root/engine/splash"
+    -D CACHE_DIR="$CACHE_DIR"
+    -D TOOL_SB="$PROFILES_DIR/splash.sb"
+    -D LOG_DIR="$(canon "$STATE_DIR")/logs"
+  )
+  if [[ "$root" == /nix/store/*/libexec ]]; then
+    profile+=(-D SPLASH_NIX_PACKAGE="${root%/libexec}")
+  fi
+}
+
+cmd_splash() {
+  local root python host
+  local -a profile
+  splash_profile
+  local target model_dir=/dev/null draft_dir=/dev/null projector=/dev/null id alias
+  local -a args=(serve --help)
+  if [[ -z "$want_help" ]]; then
+    # Check the Mac before a large download. The launcher checks again at startup.
+    "${profile[@]}" -D MODEL_DIR=/dev/null -D DRAFT_DIR=/dev/null -D MMPROJ=/dev/null \
+      -f "$PROFILES_DIR/run.sb" "$root/engine/splash" device-check
+    if [[ ! -d "$MODEL" && ( -f "$MODEL" || "$MODEL" == *:* || "${MODEL,,}" == *-gguf ) ]]; then
+      target="$(resolve_model "$MODEL")"
+      target="$(realpath "$target")"
+      model_dir="${target%/*}"
+    else
+      target="$(resolve_mlx_model "$MODEL")"
+      model_dir="$target"
+    fi
+    id="${MODEL%%:*}"
+    if [[ -e "$MODEL" ]]; then
+      id="${target##*/}"
+      id="${id//[^a-zA-Z0-9_]/_}"
+      id="local/${id:0:96}"
+    elif [[ "$MODEL" == *:* && "${MODEL#*:}" =~ ^[[:alnum:]][[:alnum:]_-]{0,63}$ ]]; then
+      id="$MODEL"
+    fi
+    # Pi's openai-compatible/* selector matches one path component.
+    alias="${id#*/}"
+    alias="${alias//:/-}"
+    if [[ -z "$draft" ]]; then
+      draft="$(splash_draft)"
+      # Only accept a repository ID from the sandbox.
+      valid_hf_repo "$draft" && safe_rel_path "$draft" && [[ ! -d "$draft" ]] ||
+        die "invalid Splash draft repository. Use --draft-model."
+    fi
+    draft_dir="$(resolve_mlx_model "$draft")"
+    args=(serve --offline --allow-idle-sleep --model "$id" --model-dir "$target"
+      --draft-model "$draft_dir" --host "$host" --port "$PORT"
+      --served-model-name "$alias" --announce-served-name)
+    if [[ "$ane" == --enable-ane ]]; then
+      profile+=(-D DARWIN_ANE_CACHE="$DARWIN_ANE_CACHE")
+    else
+      args+=(--disable-ane)
+    fi
+    if [[ -n "${MMPROJ:-}" ]]; then
+      projector="$(resolve_model "$MMPROJ" mmproj)"
+      projector="$(realpath "$projector")"
+      args+=(--mmproj "$projector")
+    fi
+    args+=("${extra_args[@]}")
+    info "model:" "$alias"
+    info "draft:" "$draft_dir"
+    if [[ -n "$socket" ]]; then info "socket:" "$NET_TARGET"; else info "address:" "$host:$PORT"; fi
+  fi
+
+  cd "$CACHE_DIR"
+  exec "${profile[@]}" \
+    -D MODEL_DIR="$model_dir" \
+    -D DRAFT_DIR="$draft_dir" \
+    -D MMPROJ="$projector" \
+    -f "$PROFILES_DIR/run.sb" \
+    "$python" -I -B -u "$root/install/launcher.py" "${args[@]}"
+}
+
+cmd_python_server() {
+  # Resolve the shared MLX and Splash listener options before downloads.
   # MODEL is intentionally global: the flag overrides the env var.
   local -a extra_args=()
-  local socket="" want_help="" host_arg="" tcp_host="" port_arg=""
-  [[ $# -gt 0 ]] || want_help=1
+  local socket="" want_help="" host_arg="" tcp_host="" port_arg="" draft="" ane=""
+  if [[ "$cmd" == splash && "${1:-}" == serve ]]; then shift; fi
+  [[ $# -gt 0 || -n "${MODEL:-}" ]] || want_help=1
   while [[ $# -gt 0 ]]; do
-    case "$1" in
-    --model)
+    case "$cmd:$1" in
+    splash:--model=* | splash:--draft-model=* | splash:--mmproj=*)
+      set -- "${1%%=*}" "${1#*=}" "${@:2}"
+      continue
+      ;;
+    splash:--model-dir | splash:--model-dir=*) die "use --model for local Splash weights" ;;
+    splash:--enable-ane | splash:--disable-ane)
+      [[ -z "$ane" || "$ane" == "$1" ]] || die "choose either --enable-ane or --disable-ane"
+      ane="$1"
+      shift
+      ;;
+    splash:--draft-model)
+      need_arg "$@"
+      draft="$2"
+      shift 2
+      ;;
+    splash:--mmproj)
+      need_arg "$@"
+      MMPROJ="$2"
+      shift 2
+      ;;
+    *:--model)
       need_arg "$@"
       MODEL="$2"
       shift 2
       ;;
-    --socket)
-      socket="$STATE_DIR/sockets/mlx-server.sock"
+    *:--socket)
+      socket="$STATE_DIR/sockets/$cmd.sock"
       tcp_host=""
       shift
       ;;
-    --host | --host=*)
+    *:--host | *:--host=*)
       # Same as in cmd_llama: .sock means a unix socket, otherwise TCP.
       host_arg="${1#--host}"
       host_arg="${host_arg#=}"
@@ -775,7 +934,7 @@ cmd_mlx() {
         socket=""
       fi
       ;;
-    --port | --port=*)
+    *:--port | *:--port=*)
       # Consumed rather than passed through, as in cmd_llama.
       port_arg="${1#--port}"
       port_arg="${port_arg#=}"
@@ -789,7 +948,7 @@ cmd_mlx() {
       [[ "$port_arg" =~ ^[0-9]+$ ]] || die "not a port number: $port_arg"
       PORT="$port_arg"
       ;;
-    -h | --help)
+    *:-h | *:--help)
       # Recorded, not consumed: with a model this passes through to the
       # running server's --help; without one it selects help-only mode.
       want_help=1
@@ -802,6 +961,13 @@ cmd_mlx() {
       ;;
     esac
   done
+  if [[ "$cmd" == splash ]]; then
+    [[ -n "${MODEL:-}" || -n "$want_help" ]] || die "use --model or set MODEL"
+    socket="${socket#unix:}"
+    select_net "$socket"
+    cmd_splash
+    return
+  fi
   # Help without a model: run the server's own --help under the normal
   # sandbox with nothing to serve — MODEL_DIR becomes /dev/null, which the
   # profile can reference but which grants no file (the CA_FILE
@@ -942,6 +1108,7 @@ cmd_mlx() {
 }
 
 # ── Main ──────────────────────────────────────────────────
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 [[ $# -ge 1 ]] || usage
 
 # Only pipes cross into seatbelt; resolve_stdio grants no log file paths.
@@ -954,7 +1121,7 @@ fi
 cmd="$1"
 shift
 case "$cmd" in
-llama-server | llama-bench | mlx-server)
+llama-server | llama-bench | mlx-server | splash)
   private_state_dir
   if ((log_enabled)); then start_logging "$cmd"; fi
   ;;
@@ -962,7 +1129,7 @@ esac
 case "$cmd" in
 llama-server) cmd_llama "$@" ;;
 llama-bench) cmd_bench "$@" ;;
-mlx-server) cmd_mlx "$@" ;;
+mlx-server | splash) cmd_python_server "$@" ;;
 -h | --help | help) usage ;;
 *) die "unknown command: $cmd" ;;
 esac

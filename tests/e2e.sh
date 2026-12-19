@@ -120,7 +120,8 @@ LLAMA_SERVER="$(flake_bin llama-cpp llama-server LLAMA_SERVER)"
 LLAMA_BENCH="$(flake_bin llama-cpp llama-bench LLAMA_BENCH)"
 MLX_SERVER="$(flake_bin mlx-lm mlx_lm.server MLX_SERVER)"
 MLX_VLM_SERVER="$(flake_bin mlx-vlm mlx_vlm.server MLX_VLM_SERVER)"
-export LLAMA_SERVER LLAMA_BENCH MLX_SERVER MLX_VLM_SERVER
+SPLASH="$(flake_bin splash splash SPLASH)"
+export LLAMA_SERVER LLAMA_BENCH MLX_SERVER MLX_VLM_SERVER SPLASH
 
 # ── Direct-profile probes ─────────────────────────────────
 # The per-user darwin dirs and profile params, mirroring sandbox.sh.
@@ -749,6 +750,62 @@ if [[ -n "$PY" ]]; then
   fi
 else
   skip "probe: getfqdn survives under mlx-server.sb" "no python3 in $PKG_STORE"
+fi
+
+# Splash requires a large target. Test the packaged launcher without weights.
+if [[ -n "$SPLASH" ]] && "$SANDBOX" splash --help >"$WORK/splash-help.log" 2>&1 &&
+  grep -q 'splash serve' "$WORK/splash-help.log"; then
+  ok "Splash launcher in Seatbelt"
+else
+  fail "Splash launcher in Seatbelt" "$WORK/splash-help.log"
+fi
+
+if [[ -n "$SPLASH" ]] && "$BASH" "$ROOT/tests/splash-sandbox.sh" >"$WORK/splash-probes.log" 2>&1; then
+  ok "Splash file, process and network permissions"
+else
+  fail "Splash file, process and network permissions" "$WORK/splash-probes.log"
+fi
+
+if [[ -n "${TEST_SPLASH_MODEL:-}" ]]; then
+  splash_args=(--model "$TEST_SPLASH_MODEL" --max-context 32768)
+  if [[ -n "${TEST_SPLASH_DRAFT:-}" ]]; then
+    splash_args+=(--draft-model "$TEST_SPLASH_DRAFT")
+  fi
+  start_server splash splash --host "$SCRATCH/splash.sock" "${splash_args[@]}"
+  if wait_http "--unix-socket $SCRATCH/splash.sock http://localhost/health" 1800 &&
+    python3 - "$SCRATCH/splash.sock" <<'PY'
+import http.client
+import json
+import socket
+import sys
+
+def request(method, path, body=None):
+    connection = http.client.HTTPConnection("127.0.0.1", 8080)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(120)
+        sock.connect(sys.argv[1])
+        connection.sock = sock
+        connection.request(method, path, body, {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        assert response.status == 200, response.read()
+        return response.read()
+
+model = json.loads(request("GET", "/v1/models"))["data"][0]
+assert model["id"] and "/" not in model["id"], model
+assert model["context_length"] == model["max_model_len"] == 32768, model
+body = json.dumps({"model": model["id"], "stream": True, "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "Say OK."}]})
+stream = request("POST", "/v1/chat/completions", body)
+assert b'"choices"' in stream and b"data: [DONE]" in stream, stream
+PY
+  then
+    ok "Splash socket, Pi model discovery, context and streaming"
+  else
+    fail "Splash socket, Pi model discovery, context and streaming" "$WORK/splash.log"
+  fi
+  stop_server
+else
+  skip "Splash inference" "set TEST_SPLASH_MODEL on an M3 or later with macOS 26.4+"
 fi
 
 # ── Summary ───────────────────────────────────────────────
