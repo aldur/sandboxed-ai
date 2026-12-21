@@ -34,21 +34,21 @@
           (
             finalAttrs: old: {
               # Track upstream releases independently of nixpkgs.
-              version = "1.1.1";
+              version = "1.2.0";
               # nixpkgs backports target its own source version.
               patches = [ ];
               src = pkgs.fetchFromGitHub {
                 owner = "ggml-org";
                 repo = "llama.cpp";
                 tag = "v${finalAttrs.version}";
-                hash = "sha256-ERuZOTZtLuMDDRqMhdE+aR57bFqwZ3S7u1k1RByjzww=";
+                hash = "sha256-dxhLLqhme7PI0HYjNCG+wWHeNPHSSjJqzazTp1inWiw=";
                 leaveDotGit = true;
                 postFetch = ''
                   git -C "$out" rev-parse --short HEAD > $out/COMMIT
                   find "$out" -name .git -print0 | xargs -0 rm -rf
                 '';
               };
-              npmDepsHash = "sha256-ogXf1Ay3TnCLbkMcXVHdZhxL3PzJdlMT+RyXpcy/Qrw=";
+              npmDepsHash = "sha256-DTRhawes52okfj8z8F5fhrU7KeAOUoxyAcb1xaaRyiw=";
               cmakeFlags =
                 builtins.filter (f: builtins.match "-D(GGML_NATIVE|BUILD_SHARED_LIBS).*" f == null) (
                   old.cmakeFlags or [ ]
