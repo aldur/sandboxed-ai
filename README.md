@@ -193,4 +193,4 @@ Environment:
 [1]: https://github.com/ml-explore/mlx-lm
 [2]: https://aldur.blog/articles/2026/03/12/sandboxing-local-models-on-macos
 [3]: https://github.com/aldur/dotfiles/blob/master/base_hosts/pi-container/README.md#offline-inference-on-macos
-[4]: https://github.com/incoai/splash/releases/tag/1.8.2
+[4]: https://github.com/incoai/splash/releases

@@ -22,7 +22,7 @@
   };
 
   outputs =
-    { nixpkgs, dotfiles, ... }:
+    { self, nixpkgs, dotfiles, ... }:
     let
       system = "aarch64-darwin";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -35,6 +35,7 @@
             finalAttrs: old: {
               # Track upstream releases independently of nixpkgs.
               version = "1.2.0";
+              passthru.updatePin.args = "--version=stable --use-github-releases --version-regex 'v(.*)'";
               # nixpkgs backports target its own source version.
               patches = [ ];
               src = pkgs.fetchFromGitHub {
@@ -68,6 +69,7 @@
 
       splash = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
         pname = "splash";
+        passthru.updatePin.args = "--version=stable --use-github-releases";
         version = "1.8.2";
         src = pkgs.fetchurl {
           url = "https://github.com/incoai/splash/releases/download/${finalAttrs.version}/splash-${finalAttrs.version}-arm64-macos26.tar.gz";
@@ -119,6 +121,7 @@
           });
           mlx-lm = pyPrev.mlx-lm.overrideAttrs (old: {
             patches = (old.patches or [ ]) ++ [ ./patches/mlx-lm-unix-socket.patch ];
+            passthru.updatePin.exempt = "The flake inputs set the MLX package version.";
             makeWrapperArgs = (old.makeWrapperArgs or [ ]) ++ filelockWrapperArgs;
           });
         };
@@ -151,6 +154,7 @@
       # whose config carries a vision tower.
       mlx-vlm = mlxPython.pkgs.toPythonApplication (
         mlxPython.pkgs.mlx-vlm.overrideAttrs (old: {
+          passthru.updatePin.exempt = "The flake inputs set the MLX package version.";
           makeWrapperArgs = (old.makeWrapperArgs or [ ]) ++ filelockWrapperArgs;
           propagatedBuildInputs = (old.propagatedBuildInputs or [ ]) ++ [
             mlxPython.pkgs.torch
@@ -260,7 +264,18 @@
       mkDevShell = engines: pkgs.mkShell { packages = [ (mkSandboxedAi engines) ]; };
     in
     {
+      updatePins = dotfiles.lib.updatePins.mkLegs { inherit (nixpkgs) lib; } {
+        linux = [ ];
+        darwin = dotfiles.lib.updatePins.discover { inherit (nixpkgs) lib; } {
+          inherit self;
+          packages = self.packages.${system};
+          inherit (pkgs.stdenv) hostPlatform;
+        };
+        runners.darwin = "macos-15";
+      };
+
       packages.${system} = {
+        inherit (dotfiles.packages.${system}) update-pins;
         inherit
           llama-cpp
           mlx-lm
