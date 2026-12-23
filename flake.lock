@@ -22,11 +22,11 @@
         "systems": "systems"
       },
       "locked": {
-        "lastModified": 1797617108,
-        "narHash": "sha256-z2kiwY5jsMUI6bWa7aCAKBVQQb0PkAPBOUxmU823RRs=",
+        "lastModified": 1797923636,
+        "narHash": "sha256-SjJ2EVr3PrtQV7Dj8V6KIcptEc6+gxwKmerpKUUo8So=",
         "owner": "aldur",
         "repo": "dotfiles",
-        "rev": "bf72250c263f8a250182dc00f531ba81544e24f8",
+        "rev": "9c8398cafd6924ef80f063d695d6da7ef8495227",
         "type": "github"
       },
       "original": {
@@ -59,7 +59,7 @@
     "gh-signing-keys": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-YbBiJjl0CkHEKnWYKw8SdFlpg4JKontJKETv1KjaeDg=",
+        "narHash": "sha256-iesG2uwPZX1/mNa+sgDhzQN/+4CAMpVBNnF7SXtCyUM=",
         "type": "file",
         "url": "https://api.github.com/users/aldur/ssh_signing_keys"
       },

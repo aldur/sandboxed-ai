@@ -70,10 +70,10 @@
       splash = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
         pname = "splash";
         passthru.updatePin.args = "--version=stable --use-github-releases";
-        version = "1.8.2";
+        version = "1.9.1";
         src = pkgs.fetchurl {
           url = "https://github.com/incoai/splash/releases/download/${finalAttrs.version}/splash-${finalAttrs.version}-arm64-macos26.tar.gz";
-          hash = "sha256-jEyfqDzsSuvq6jpOKi05O4xHtyBRHM1RpWMAiqxQ7L0=";
+          hash = "sha256-ZxZoGatFO/L/oiLXf/UL++Hgjnt8VKEAo2Bv4cFY35Q=";
         };
         # Keep the signed Python runtime and Metal libraries intact.
         dontFixup = true;
@@ -121,7 +121,9 @@
           });
           mlx-lm = pyPrev.mlx-lm.overrideAttrs (old: {
             patches = (old.patches or [ ]) ++ [ ./patches/mlx-lm-unix-socket.patch ];
-            passthru.updatePin.exempt = "The flake inputs set the MLX package version.";
+            passthru = old.passthru // {
+              updatePin.exempt = "The flake inputs set the MLX package version.";
+            };
             makeWrapperArgs = (old.makeWrapperArgs or [ ]) ++ filelockWrapperArgs;
           });
         };
@@ -154,7 +156,9 @@
       # whose config carries a vision tower.
       mlx-vlm = mlxPython.pkgs.toPythonApplication (
         mlxPython.pkgs.mlx-vlm.overrideAttrs (old: {
-          passthru.updatePin.exempt = "The flake inputs set the MLX package version.";
+          passthru = old.passthru // {
+            updatePin.exempt = "The flake inputs set the MLX package version.";
+          };
           makeWrapperArgs = (old.makeWrapperArgs or [ ]) ++ filelockWrapperArgs;
           propagatedBuildInputs = (old.propagatedBuildInputs or [ ]) ++ [
             mlxPython.pkgs.torch
