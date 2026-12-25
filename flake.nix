@@ -70,10 +70,10 @@
       splash = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
         pname = "splash";
         passthru.updatePin.args = "--version=stable --use-github-releases";
-        version = "1.9.1";
+        version = "1.9.2";
         src = pkgs.fetchurl {
           url = "https://github.com/incoai/splash/releases/download/${finalAttrs.version}/splash-${finalAttrs.version}-arm64-macos26.tar.gz";
-          hash = "sha256-ZxZoGatFO/L/oiLXf/UL++Hgjnt8VKEAo2Bv4cFY35Q=";
+          hash = "sha256-H9lvXk1bITk1VE9+Qq7+Mr0kvlfAzBp4ApJjjlMrQZw=";
         };
         # Keep the signed Python runtime and Metal libraries intact.
         dontFixup = true;
