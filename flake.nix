@@ -11,7 +11,6 @@
         nixpkgs-unstable.follows = "nixpkgs";
         agenix.follows = "";
         clipshare.follows = "";
-        dashp.follows = "";
         detnix.follows = "";
         home-manager.follows = "";
         nix-index-database.follows = "";
@@ -133,16 +132,9 @@
       # the Python package set also rebuilds PyTorch and build tools.
       filelock = mlxPython.pkgs.filelock.overrideAttrs (old: {
         postPatch = (old.postPatch or "") + ''
-          if test -f src/filelock/_strict.py; then
-            module=src/filelock/_strict.py
-            support='_HAS_LINK and os.link in os.supports_follow_symlinks'
-          else
-            module=src/filelock/_soft/_strict/_publication.py
-            support=SUPPORTS.link_follow_symlinks
-          fi
-          substituteInPlace "$module" --replace-fail \
+          substituteInPlace src/filelock/_soft/_strict/_publication.py --replace-fail \
             '_LINK_HONORS_FOLLOW_SYMLINKS: Final[bool] = _probe_link_follow_symlinks()' \
-            "_LINK_HONORS_FOLLOW_SYMLINKS: Final[bool] = $support"
+            '_LINK_HONORS_FOLLOW_SYMLINKS: Final[bool] = SUPPORTS.link_follow_symlinks'
         '';
         postCheck = ''
           ${old.postCheck or ""}
@@ -150,14 +142,12 @@
             python ${./tests/filelock-import.py}
         '';
       });
-      filelockWrapperArgs =
-        pkgs.lib.optionals (pkgs.lib.versionAtLeast mlxPython.pkgs.filelock.version "3.30")
-          [
-            "--prefix"
-            "PYTHONPATH"
-            ":"
-            "${filelock}/${mlxPython.sitePackages}"
-          ];
+      filelockWrapperArgs = [
+        "--prefix"
+        "PYTHONPATH"
+        ":"
+        "${filelock}/${mlxPython.sitePackages}"
+      ];
 
       # `mlx_lm.server` (and the rest of the mlx_lm.* CLI) on PATH.
       mlx-lm = mlxPython.pkgs.toPythonApplication mlxPython.pkgs.mlx-lm;
