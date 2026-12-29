@@ -132,7 +132,18 @@
       # Load the patched module through the server wrappers. An override in
       # the Python package set also rebuilds PyTorch and build tools.
       filelock = mlxPython.pkgs.filelock.overrideAttrs (old: {
-        patches = (old.patches or [ ]) ++ [ ./patches/filelock-no-import-probe.patch ];
+        postPatch = (old.postPatch or "") + ''
+          if test -f src/filelock/_strict.py; then
+            module=src/filelock/_strict.py
+            support='_HAS_LINK and os.link in os.supports_follow_symlinks'
+          else
+            module=src/filelock/_soft/_strict/_publication.py
+            support=SUPPORTS.link_follow_symlinks
+          fi
+          substituteInPlace "$module" --replace-fail \
+            '_LINK_HONORS_FOLLOW_SYMLINKS: Final[bool] = _probe_link_follow_symlinks()' \
+            "_LINK_HONORS_FOLLOW_SYMLINKS: Final[bool] = $support"
+        '';
         postCheck = ''
           ${old.postCheck or ""}
           PYTHONPATH="$out/${mlxPython.sitePackages}:$PYTHONPATH" \

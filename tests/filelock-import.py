@@ -1,6 +1,5 @@
 """Check that filelock imports without a temporary directory or a hard link."""
 
-import importlib
 import sys
 
 
@@ -10,4 +9,4 @@ def deny_probe(event, _args):
 
 
 sys.addaudithook(deny_probe)
-importlib.import_module("filelock")
+from filelock import StrictSoftFileLock  # noqa: E402, F401
