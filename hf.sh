@@ -329,6 +329,9 @@ resolve_model() {
     abspath "$spec"
     return
   fi
+  if [[ -d "$spec" ]]; then
+    die "pass a .gguf file (first shard for split models) or org/repo:QUANT, not a directory: $spec"
+  fi
 
   # Must look like an HF ref: org/repo[...], not an absolute path.
   [[ "$spec" == */* && "$spec" != /* ]] ||
@@ -452,6 +455,9 @@ resolve_hf_file() {
   if [[ -f "$spec" ]]; then
     abspath "$spec"
     return
+  fi
+  if [[ -d "$spec" ]]; then
+    die "$what must be a file or org/repo:file, not a directory: $spec"
   fi
 
   # Must look like an HF ref: org/repo[:file], not an absolute path.

@@ -21,7 +21,7 @@ set -euo pipefail
 # need a modern bash (nix and homebrew both ship 5.x).
 ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) ||
   {
-    printf 'error: bash >= 4.4 required (found %s)\n' "$BASH_VERSION" >&2
+    printf 'error: bash >= 4.4 required (found %s) — install with "brew install bash" or use nix\n' "$BASH_VERSION" >&2
     exit 1
   }
 SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,9 +45,9 @@ STATE_DIR="$(realpath "$STATE_DIR" 2>/dev/null || printf '%s' "$STATE_DIR")"
 CACHE_DIR="$STATE_DIR/cache"
 TMPDIR="$STATE_DIR/tmp"
 # Weights are large and often belong on another volume; SANDBOXED_AI_MODELS
-# relocates them. Give it a real path, not a symlink: seatbelt matches
-# resolved paths, so a link would not match the granted MODEL_DIR.
+# relocates them. Resolve symlinks so Seatbelt matches MODEL_DIR.
 MODELS_DIR="${SANDBOXED_AI_MODELS:-$STATE_DIR/models}"
+MODELS_DIR="$(realpath "$MODELS_DIR" 2>/dev/null || printf '%s' "$MODELS_DIR")"
 
 # The binary that enforces every profile in this repo, by absolute path.
 # Never resolved through PATH: PATH is inherited from the caller (and passed
@@ -84,9 +84,6 @@ die() {
 }
 # Prints to stdout; callers whose stdout is captured redirect to stderr.
 info() { printf '  %-14s %s\n' "$1" "$2"; }
-
-[[ -x "$SANDBOX_EXEC" ]] ||
-  die "$SANDBOX_EXEC not found or not executable — seatbelt is required"
 
 # Shared Hugging Face download and resolution machinery (also sourced by
 # sandbox-linux.sh). It uses die, info, MODELS_DIR and hf_curl from this
@@ -243,14 +240,14 @@ EOF
 # bin/* as links into Cellar, nix links python3 → python3.13) would be
 # denied if the link path were granted instead.
 resolve_binary() {
-  local override="$1" name="$2" var="$3" bin
+  local override="$1" name="$2" var="$3" hint="${4:-}" bin
 
   if [[ -n "$override" ]]; then
     [[ -x "$override" ]] || die "$name not executable: $override (from \$$var)"
     bin="$(abspath "$override")"
   else
     bin="$(command -v "$name")" ||
-      die "$name not found on PATH. Install it or set $var."
+      die "$name not found on PATH. ${hint:-Install it or set $var.}"
   fi
   realpath "$bin" 2>/dev/null || printf '%s' "$bin"
 }
@@ -296,7 +293,7 @@ shebang_interp() {
 # instead of allowing the whole package store (which under Homebrew is
 # every binary in /opt/homebrew). Two shapes are covered:
 #   nix:      bin/x (bash wrapper) → bash → bin/.x-wrapped → python3
-#   homebrew: bin/x (python script)            → python3
+#   homebrew: bin/x (python script) → python3 [→ Python.app/Contents/MacOS/Python]
 # Sets MLX_INTERP, MLX_WRAPPED and MLX_WRAPPED_INTERP, each /dev/null when
 # that link is absent — sandbox-exec errors on a parameter referenced but
 # never passed, and /dev/null cannot be exec'd. Nothing deeper is needed:
@@ -311,10 +308,26 @@ resolve_mlx_exec() {
     MLX_WRAPPED_INTERP="$(shebang_interp "$MLX_WRAPPED")"
   else
     MLX_WRAPPED=""
+    # macOS framework builds (Homebrew Python) exec Python.app from bin/python3.*.
+    if [[ "$MLX_INTERP" == */Frameworks/Python.framework/Versions/*/bin/* ]]; then
+      local fw_dir="${MLX_INTERP%/bin/*}"
+      local fw_python="$fw_dir/Resources/Python.app/Contents/MacOS/Python"
+      if [[ -x "$fw_python" ]]; then
+        fw_python="$(realpath "$fw_python" 2>/dev/null || printf '%s' "$fw_python")"
+        [[ "$fw_python" == "$fw_dir"/* ]] && MLX_WRAPPED_INTERP="$fw_python"
+      fi
+    fi
   fi
   : "${MLX_INTERP:=/dev/null}"
   : "${MLX_WRAPPED:=/dev/null}"
   : "${MLX_WRAPPED_INTERP:=/dev/null}"
+}
+
+# Check whether the resolved mlx_lm/mlx_vlm package supports --host *.sock.
+mlx_supports_socket() {
+  local bin="$1" pkg="$2" site
+  site="$(cd -P -- "$(dirname -- "$bin")/.." && pwd)"
+  grep -Fq 'endswith(".sock")' "$site"/lib/python*/site-packages/"$pkg"/server.py 2>/dev/null
 }
 
 # The CA bundle the mlx profile grants read on: huggingface_hub builds an
@@ -550,7 +563,8 @@ cmd_llama() {
     model_dir="${model_path%/*}"
     model_alias="${model_dir##*/}"
   fi
-  llama_server="$(resolve_binary "${LLAMA_SERVER:-}" llama-server LLAMA_SERVER)"
+  llama_server="$(resolve_binary "${LLAMA_SERVER:-}" llama-server LLAMA_SERVER \
+    "Install with 'brew install llama.cpp', use 'nix develop', or set LLAMA_SERVER.")"
   pkg_store="$(pkg_store_for "$llama_server")"
 
   # A vision model is served from two GGUFs: the model plus a multimodal
@@ -684,7 +698,8 @@ cmd_bench() {
     model_path="$(resolve_model "$MODEL")"
     model_dir="${model_path%/*}"
   }
-  llama_bench="$(resolve_binary "${LLAMA_BENCH:-}" llama-bench LLAMA_BENCH)"
+  llama_bench="$(resolve_binary "${LLAMA_BENCH:-}" llama-bench LLAMA_BENCH \
+    "Install with 'brew install llama.cpp', use 'nix develop', or set LLAMA_BENCH.")"
   pkg_store="$(pkg_store_for "$llama_bench")"
 
   # Own scratch and Metal cache, not llama-server's — see CACHE_DIR above
@@ -764,15 +779,32 @@ print(target.family.draft_repo)
 PYTHON
 }
 
+# Append Seatbelt ancestor-metadata parameters for Splash's package root.
+splash_package_params() {
+  local pkg_root="$1"
+  if [[ "$pkg_root" =~ ^/nix/store/[^/]+/libexec$ ]]; then
+    profile+=(-D SPLASH_NIX_PACKAGE="${pkg_root%/libexec}")
+  elif [[ "$pkg_root" =~ ^/opt/homebrew/Cellar/[^/]+/[^/]+/libexec$ ]]; then
+    local brew_pkg="${pkg_root%/libexec}"
+    profile+=(
+      -D SPLASH_BREW_FORMULA="${brew_pkg%/*}"
+      -D SPLASH_BREW_PACKAGE="$brew_pkg"
+    )
+  else
+    die "unsupported Splash layout at $pkg_root (expected Nix store or Homebrew Cellar)"
+  fi
+}
+
 # Set the executable paths and Seatbelt arguments for the launcher and probes.
 splash_profile() {
   local bin lock=/dev/null
-  bin="$(resolve_binary "${SPLASH:-}" splash SPLASH)"
+  bin="$(resolve_binary "${SPLASH:-}" splash SPLASH \
+    "Install with 'brew install incoai/tap/splash', use 'nix develop .#splash', or set SPLASH.")"
   pkg_store_for "$bin" >/dev/null
   root="${bin%/bin/splash}/libexec"
   host="${tcp_host:-127.0.0.1}"
   [[ -f "$root/release.json" && -x "$root/engine/splash" && -f "$root/install/launcher.py" ]] ||
-    die "expected a packaged Splash CLI at $root. Use nix develop .#splash."
+    die "expected a packaged Splash CLI at $root. Install with 'brew install incoai/tap/splash' or 'nix develop .#splash'."
   python="$(realpath "$root/python/bin/python3")"
   if [[ -n "$socket" ]]; then
     (LC_ALL=C; ((${#NET_TARGET} <= 103))) || die "socket path exceeds 103 bytes: $NET_TARGET"
@@ -807,9 +839,7 @@ splash_profile() {
     -D TOOL_SB="$PROFILES_DIR/splash.sb"
     -D LOG_DIR="$(canon "$STATE_DIR")/logs"
   )
-  if [[ "$root" == /nix/store/*/libexec ]]; then
-    profile+=(-D SPLASH_NIX_PACKAGE="${root%/libexec}")
-  fi
+  splash_package_params "$root"
 }
 
 cmd_splash() {
@@ -826,6 +856,8 @@ cmd_splash() {
       target="$(resolve_model "$MODEL")"
       target="$(realpath "$target")"
       model_dir="${target%/*}"
+    elif [[ -d "$MODEL" && ! -f "$MODEL/config.json" && -n "$(cd -- "$MODEL" 2>/dev/null && find . -maxdepth 2 -name '*.gguf' -print -quit 2>/dev/null)" ]]; then
+      die "pass a .gguf file (first shard for split models) or org/repo:QUANT, not a directory: $MODEL"
     else
       target="$(resolve_mlx_model "$MODEL")"
       model_dir="$target"
@@ -1023,18 +1055,25 @@ cmd_python_server() {
   # model_id is what clients must send in the OpenAI `model` field — the
   # servers key their model cache on that string. Reported below rather than
   # recorded: /v1/models serves it to clients that discover.
-  local mlx_server model_id="$serve_ref"
+  local mlx_server mlx_pkg="mlx_lm" model_id="$serve_ref"
   if [[ -n "$help_only" ]]; then
     # No config.json to inspect: show the text server's help. (Vision
     # models are served by mlx_vlm.server, whose flags differ.)
-    mlx_server="$(resolve_binary "${MLX_SERVER:-}" mlx_lm.server MLX_SERVER)"
+    mlx_server="$(resolve_binary "${MLX_SERVER:-}" mlx_lm.server MLX_SERVER \
+      "Install with 'brew install mlx-lm', use 'nix develop .#mlx-lm', or set MLX_SERVER.")"
   elif grep -q '"vision_config"' "$model_dir/config.json"; then
-    mlx_server="$(resolve_binary "${MLX_VLM_SERVER:-}" mlx_vlm.server MLX_VLM_SERVER)"
+    mlx_pkg="mlx_vlm"
+    mlx_server="$(resolve_binary "${MLX_VLM_SERVER:-}" mlx_vlm.server MLX_VLM_SERVER \
+      "MLX vision models require mlx_vlm.server (use 'nix develop .#mlx-vlm' or set MLX_VLM_SERVER).")"
   else
-    mlx_server="$(resolve_binary "${MLX_SERVER:-}" mlx_lm.server MLX_SERVER)"
+    mlx_server="$(resolve_binary "${MLX_SERVER:-}" mlx_lm.server MLX_SERVER \
+      "Install with 'brew install mlx-lm', use 'nix develop .#mlx-lm', or set MLX_SERVER.")"
     # mlx_lm.server only maps the literal "default_model" to its --model
     # when that is a path (a repo id resolves through the seeded cache).
     [[ "$serve_ref" == "$model_dir" ]] && model_id="default_model"
+  fi
+  if [[ -z "$help_only" && -n "$socket" ]] && ! mlx_supports_socket "$mlx_server" "$mlx_pkg"; then
+    die "UNIX sockets (--socket / --host *.sock) require the Nix build of ${mlx_pkg//_/-} (use 'nix develop .#${mlx_pkg//_/-}')"
   fi
 
   local pkg_store
@@ -1109,6 +1148,8 @@ cmd_python_server() {
 
 # ── Main ──────────────────────────────────────────────────
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+[[ -x "$SANDBOX_EXEC" ]] ||
+  die "$SANDBOX_EXEC not found or not executable — seatbelt is required"
 [[ $# -ge 1 ]] || usage
 
 # Only pipes cross into seatbelt; resolve_stdio grants no log file paths.

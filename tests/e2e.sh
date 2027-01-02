@@ -22,6 +22,7 @@ set -uo pipefail
 ROOT="$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd)"
 SANDBOX="$ROOT/sandbox.sh"
 "$BASH" "$ROOT/tests/state.sh" || exit 1
+"$BASH" "$ROOT/tests/unit.sh" || exit 1
 PORT=8080
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/sandboxed-ai"
 
@@ -133,6 +134,12 @@ PKG_STORE="${TEST_PKG_STORE:-/nix}"
 # the interpreter is not in the package store the profiles grant.
 PY="$(realpath "$(command -v python3)" 2>/dev/null || true)"
 [[ "$PY" == "$PKG_STORE"/* ]] || PY=""
+# macOS framework builds (Homebrew Python) exec Python.app from bin/python3.*.
+PY_APP=/dev/null
+if [[ "$PY" == */Frameworks/Python.framework/Versions/*/bin/* ]]; then
+  _py_fw="${PY%/bin/*}/Resources/Python.app/Contents/MacOS/Python"
+  [[ -x "$_py_fw" ]] && PY_APP="$(realpath "$_py_fw" 2>/dev/null || printf '%s' "$_py_fw")"
+fi
 
 # Run Python with the same grants as the MLX server.
 mlx_probe() (
@@ -153,7 +160,7 @@ mlx_probe() (
     -D DARWIN_METALFE_CACHE="$DARWIN_CACHE/com.apple.metalfe" \
     -D CA_FILE=/dev/null \
     -D MLX_SERVER="$PY" \
-    -D MLX_INTERP=/dev/null \
+    -D MLX_INTERP="$PY_APP" \
     -D MLX_WRAPPED=/dev/null \
     -D MLX_WRAPPED_INTERP=/dev/null \
     -D MODEL_DIR="$STATE_DIR/models" \
@@ -515,9 +522,10 @@ fi
 # The unix-socket support is a patch this flake applies; if the resolved
 # build lacks it, say so loudly rather than skipping quietly.
 mlx_patched() {
-  local site
+  local bin site
   [[ -n "$MLX_SERVER" ]] || return 1
-  site="$(cd -P -- "$(dirname -- "$MLX_SERVER")/.." && pwd)"
+  bin="$(realpath "$MLX_SERVER" 2>/dev/null || printf '%s' "$MLX_SERVER")"
+  site="$(cd -P -- "$(dirname -- "$bin")/.." && pwd)"
   grep -rq 'endswith(".sock")' "$site"/lib/python*/site-packages/mlx_lm/server.py 2>/dev/null
 }
 if [[ -n "$MLX_SERVER" ]] && mlx_patched; then
@@ -541,6 +549,14 @@ if [[ -n "$MLX_SERVER" ]] && mlx_patched; then
     fail "mlx-server (unix socket) becomes healthy" "$WORK/mlx-sock.log"
   fi
   stop_server
+elif [[ -n "$MLX_SERVER" && "$PKG_STORE" != /nix ]]; then
+  if "$SANDBOX" mlx-server --socket --model "$TEST_MLX_MODEL" >"$WORK/mlx-sock-unsupported.log" 2>&1; then
+    fail "mlx-server (unix socket) refuses unpatched mlx-lm cleanly" "$WORK/mlx-sock-unsupported.log"
+  elif grep -q 'require the Nix build of mlx-lm' "$WORK/mlx-sock-unsupported.log"; then
+    ok "mlx-server (unix socket) reports clearly when mlx-lm lacks socket support"
+  else
+    fail "mlx-server (unix socket) reports clearly when mlx-lm lacks socket support" "$WORK/mlx-sock-unsupported.log"
+  fi
 else
   fail "mlx-server (unix socket): the resolved mlx-lm lacks the flake's unix-socket patch ($MLX_SERVER)"
 fi
@@ -684,9 +700,16 @@ fi
 # The profile names the entry point, its shebang interpreter and any
 # wrapper indirection, so an unrelated binary from the same store must be
 # refused.
-MLX_BIN="$MLX_SERVER"
+MLX_BIN="$(realpath "$MLX_SERVER" 2>/dev/null || printf '%s' "$MLX_SERVER")"
 # A real file, not a shell builtin, and unrelated to the mlx chain.
-OTHER_BIN="$(realpath "$(command -v ls)" 2>/dev/null || true)"
+OTHER_BIN=""
+for _cand in ls bash; do
+  _cand_path="$(realpath "$(command -v "$_cand" 2>/dev/null)" 2>/dev/null || true)"
+  if [[ -n "$_cand_path" && "$_cand_path" == "$PKG_STORE"/* ]]; then
+    OTHER_BIN="$_cand_path"
+    break
+  fi
+done
 if [[ -n "$MLX_BIN" && "$OTHER_BIN" == "$PKG_STORE"/* ]]; then
   mlx_wrapped="${MLX_BIN%/*}/.${MLX_BIN##*/}-wrapped"
   [[ -x "$mlx_wrapped" ]] || mlx_wrapped=/dev/null
