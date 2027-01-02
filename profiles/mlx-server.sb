@@ -21,6 +21,10 @@
   (literal (param "MLX_WRAPPED_INTERP")))
 
 ;; ── Filesystem ───────────────────────────────────────────
+;; Homebrew Python calls realpath on its bin directory at startup.
+(if (string=? (param "PKG_STORE") "/opt/homebrew")
+  (allow file-read-metadata (literal "/opt")))
+
 ;; Python's http.server calls getfqdn() at bind; with the hosts file
 ;; readable, libinfo resolves 127.0.0.1 → localhost from it and never
 ;; falls through to mDNSResponder (whose socket the deny below kills on).

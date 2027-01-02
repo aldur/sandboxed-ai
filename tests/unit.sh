@@ -113,14 +113,11 @@ out="$(resolve_hf_file "$gguf_dir" '\.jinja' 'chat template' 2>&1)" && die "reso
 
 # ── mlx-server --socket fails before download on stock mlx-lm ──
 chmod +x "$stock_mlx/bin/mlx_lm.server"
-out="$(
-  cmd=mlx-server
-  MLX_SERVER="$stock_mlx/bin/mlx_lm.server"
-  MLX_VLM_SERVER=""
-  resolve_mlx_model() { die "should not download before socket check"; }
-  select_net() { :; }
-  cmd_python_server --socket --model org/repo 2>&1
-)" && die "mlx-server --socket unexpectedly succeeded with stock mlx-lm"
+# Run a separate shell. A function in an AND list does not honor errexit.
+out="$(XDG_STATE_HOME="$work/state" MLX_SERVER="$stock_mlx/bin/mlx_lm.server" \
+  MLX_VLM_SERVER="$work/missing" "$BASH" "$ROOT/sandbox.sh" \
+  mlx-server --socket --model org/repo 2>&1)" &&
+  die "mlx-server --socket unexpectedly succeeded with stock mlx-lm"
 [[ "$out" == *"require the Nix build of mlx-lm"* ]] ||
   die "unexpected mlx-server --socket error: $out"
 

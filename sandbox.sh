@@ -1019,8 +1019,8 @@ cmd_python_server() {
   select_net "$socket"
   if [[ -z "$help_only" && -n "$socket" ]]; then
     local _cand_lm="" _cand_vlm="" _sock_ok=0
-    _cand_lm="$(resolve_binary "${MLX_SERVER:-}" mlx_lm.server MLX_SERVER 2>/dev/null || true)"
-    _cand_vlm="$(resolve_binary "${MLX_VLM_SERVER:-}" mlx_vlm.server MLX_VLM_SERVER 2>/dev/null || true)"
+    _cand_lm="$(resolve_binary "${MLX_SERVER:-}" mlx_lm.server MLX_SERVER 2>/dev/null)" || _cand_lm=""
+    _cand_vlm="$(resolve_binary "${MLX_VLM_SERVER:-}" mlx_vlm.server MLX_VLM_SERVER 2>/dev/null)" || _cand_vlm=""
     if [[ -n "$_cand_lm" ]] && mlx_supports_socket "$_cand_lm" mlx_lm; then _sock_ok=1; fi
     if [[ -n "$_cand_vlm" ]] && mlx_supports_socket "$_cand_vlm" mlx_vlm; then _sock_ok=1; fi
     if (( !_sock_ok )) && [[ -n "$_cand_lm" || -n "$_cand_vlm" ]]; then
