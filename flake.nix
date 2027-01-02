@@ -118,11 +118,12 @@
               )
             '';
           });
-          mlx-lm = pyPrev.mlx-lm.overrideAttrs (old: {
+          mlx-lm = pyPrev.mlx-lm.overridePythonAttrs (old: {
+            # Only the optional evaluation CLI tests need the lm-eval stack.
+            nativeCheckInputs = builtins.filter (dep: dep != pyPrev.lm-eval) old.nativeCheckInputs;
+            disabledTestPaths = (old.disabledTestPaths or [ ]) ++ [ "tests/test_evaluate.py" ];
             patches = (old.patches or [ ]) ++ [ ./patches/mlx-lm-unix-socket.patch ];
-            passthru = old.passthru // {
-              updatePin.exempt = "The flake inputs set the MLX package version.";
-            };
+            passthru.updatePin.exempt = "The flake inputs set the MLX package version.";
             makeWrapperArgs = (old.makeWrapperArgs or [ ]) ++ filelockWrapperArgs;
           });
         };

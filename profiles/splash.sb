@@ -18,6 +18,13 @@
     (literal "/nix")
     (literal "/nix/store")
     (literal (param "SPLASH_NIX_PACKAGE"))))
+(if (param "SPLASH_BREW_PACKAGE")
+  (allow file-read-metadata
+    (literal "/opt")
+    (literal "/opt/homebrew")
+    (literal "/opt/homebrew/Cellar")
+    (literal (param "SPLASH_BREW_FORMULA"))
+    (literal (param "SPLASH_BREW_PACKAGE"))))
 
 (allow sysctl-read
   (sysctl-name "kern.osproductversion")

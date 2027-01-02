@@ -14,8 +14,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run shell syntax and unit checks
+        run: |
+          for script in ./*.sh tests/*.sh; do
+            bash -n "$script"
+          done
+          bash tests/state.sh
+          bash tests/unit.sh
+
   e2e:
-    name: e2e
+    name: e2e (nix)
     # Apple-silicon runner: seatbelt (sandbox-exec) and Metal are available,
     # so the servers run real GPU inference inside the real sandboxes.
     runs-on: macos-15
@@ -74,5 +91,48 @@ jobs:
             if [ -d "$reports" ]; then
               sudo find "$reports" -type f -mmin -10 \
                 \( -iname 'python*.ips' -o -iname 'python*.crash' \) -exec cat {} +
+            fi
+          done
+
+  e2e-homebrew:
+    name: e2e (homebrew)
+    # macOS 26 Apple-silicon runner: exercises Homebrew installs of llama.cpp,
+    # mlx-lm, and Splash under real Seatbelt and Metal.
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install engines via Homebrew
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install bash python llama.cpp mlx-lm incoai/tap/splash
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/state/sandboxed-ai/models
+          key: test-models-homebrew-${{ hashFiles('tests/e2e.sh') }}
+
+      - name: Run e2e tests
+        env:
+          TEST_PKG_STORE: /opt/homebrew
+          SANDBOXED_AI_TEST_COLD_METAL: "1"
+        run: |
+          export PATH="/opt/homebrew/bin:$PATH"
+          /opt/homebrew/bin/bash tests/e2e.sh
+
+      - name: Show macOS failure reports
+        if: failure()
+        run: |
+          sudo /usr/bin/log show --last 10m --style compact \
+            --predicate 'process == "sandboxd" OR eventMessage CONTAINS[c] "Sandbox:" OR eventMessage CONTAINS[c] "code signing" OR eventMessage CONTAINS[c] "memorystatus"'
+          for reports in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
+            if [ -d "$reports" ]; then
+              sudo find "$reports" -type f -mmin -10 \
+                \( -iname 'python*.ips' -o -iname 'python*.crash' -o -iname 'splash*.ips' -o -iname 'splash*.crash' \) -exec cat {} +
             fi
           done

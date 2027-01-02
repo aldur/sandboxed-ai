@@ -30,6 +30,7 @@ split_lines() {
 
 # Absolute, physical (symlink-free) path of existing file $1.
 abspath() {
+  if realpath "$1" 2>/dev/null; then return; fi
   local dir
   dir="$(CDPATH='' cd -P -- "$(dirname -- "$1")" && pwd)" ||
     die "cannot resolve path: $1"
@@ -51,20 +52,16 @@ hf_listing() {
 # every spec becomes part of a local path ("$MODELS_DIR/$repo/$file"), and
 # the HF URL normalizes ".." away at the host root, so a spec like
 # ../../org/repo would still fetch while writing outside the models dir.
-valid_hf_repo() { [[ "$1" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; }
+valid_hf_repo() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] && safe_rel_path "$1"
+}
 
-# A relative path safe to append to a directory: non-empty, not absolute,
-# and free of ".." or empty components. Applied to filenames from the
-# caller *and* from HF's listing — the listing is remote input too.
+# Check the first and last components with the same rules as the others.
+# Listings use a newline between filenames.
 safe_rel_path() {
-  [[ -n "$1" && "$1" != /* ]] || return 1
-  local -a parts
-  local part
-  IFS='/' read -ra parts <<<"$1"
-  for part in "${parts[@]}"; do
-    [[ -n "$part" && "$part" != ".." ]] || return 1
-  done
-  return 0
+  case "/$1/" in
+  *//* | */./* | */../* | *$'\n'*) return 1 ;;
+  esac
 }
 
 # Hex SHA digest of stdin, $1 bits wide. This digest gates everything a
@@ -329,6 +326,9 @@ resolve_model() {
     abspath "$spec"
     return
   fi
+  if [[ -d "$spec" ]]; then
+    die "pass a .gguf file (first shard for split models) or org/repo:QUANT, not a directory: $spec"
+  fi
 
   # Must look like an HF ref: org/repo[...], not an absolute path.
   [[ "$spec" == */* && "$spec" != /* ]] ||
@@ -452,6 +452,9 @@ resolve_hf_file() {
   if [[ -f "$spec" ]]; then
     abspath "$spec"
     return
+  fi
+  if [[ -d "$spec" ]]; then
+    die "$what must be a file or org/repo:file, not a directory: $spec"
   fi
 
   # Must look like an HF ref: org/repo[:file], not an absolute path.

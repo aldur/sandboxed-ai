@@ -18,12 +18,19 @@ scratch="$(mktemp -d "$DARWIN_ANE_CACHE.test.XXXXXX")"
 trap 'rmdir "$scratch"' EXIT
 cd "$CACHE_DIR"
 
+other_store=""
+if [[ "$root" == /nix/* && -e /opt/homebrew ]]; then
+  other_store="/opt/homebrew"
+elif [[ "$root" == /opt/homebrew/* && -e /nix ]]; then
+  other_store="/nix"
+fi
+
 for mode in off on; do
   if [[ "$mode" == on ]]; then
     profile+=(-D DARWIN_ANE_CACHE="$scratch")
   fi
   "${profile[@]}" -D MODEL_DIR=/dev/null -D DRAFT_DIR=/dev/null -D MMPROJ=/dev/null \
-    -f "$PROFILES_DIR/run.sb" "$python" -I -B - "$root" "$scratch" "$mode" <<'PY'
+    -f "$PROFILES_DIR/run.sb" "$python" -I -B - "$root" "$scratch" "$mode" "$other_store" <<'PY'
 import errno
 import socket
 import subprocess
@@ -53,6 +60,9 @@ else:
     blocked(write_cache)
 blocked(lambda: next(cache.parent.iterdir(), None))
 blocked(lambda: subprocess.run(["/usr/bin/true"], check=True))
+# Ensure Nix and Homebrew ancestor grants stay mutually exclusive.
+if sys.argv[4]:
+    blocked(lambda: Path(sys.argv[4]).stat())
 with socket.socket() as sock:
     assert sock.connect_ex(("127.0.0.1", 1)) in (errno.EPERM, errno.EACCES)
 PY
