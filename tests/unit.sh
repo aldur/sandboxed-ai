@@ -102,6 +102,28 @@ for bad_dir in "$gguf_dir" "${gguf_dir%/*}"; do
     die "unexpected error for $bad_dir: $out"
 done
 
+# ── abspath resolves symlinked files ──────────────────────
+ln -s "$gguf_dir/model-00001-of-00002.gguf" "$work/linked.gguf"
+assert_eq "$(realpath "$gguf_dir/model-00001-of-00002.gguf")" "$(abspath "$work/linked.gguf")" "abspath resolves file symlink"
+
+# ── resolve_hf_file rejects local directories clearly ─────
+out="$(resolve_hf_file "$gguf_dir" '\.jinja' 'chat template' 2>&1)" && die "resolve_hf_file accepted a directory"
+[[ "$out" == *"chat template must be a file or org/repo:file, not a directory"* ]] ||
+  die "unexpected resolve_hf_file error: $out"
+
+# ── mlx-server --socket fails before download on stock mlx-lm ──
+chmod +x "$stock_mlx/bin/mlx_lm.server"
+out="$(
+  cmd=mlx-server
+  MLX_SERVER="$stock_mlx/bin/mlx_lm.server"
+  MLX_VLM_SERVER=""
+  resolve_mlx_model() { die "should not download before socket check"; }
+  select_net() { :; }
+  cmd_python_server --socket --model org/repo 2>&1
+)" && die "mlx-server --socket unexpectedly succeeded with stock mlx-lm"
+[[ "$out" == *"require the Nix build of mlx-lm"* ]] ||
+  die "unexpected mlx-server --socket error: $out"
+
 # ── MODELS_DIR resolves symlinks ──────────────────────────
 real_models="$work/real-models"
 mkdir -p "$real_models"

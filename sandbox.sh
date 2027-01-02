@@ -314,7 +314,9 @@ resolve_mlx_exec() {
       local fw_python="$fw_dir/Resources/Python.app/Contents/MacOS/Python"
       if [[ -x "$fw_python" ]]; then
         fw_python="$(realpath "$fw_python" 2>/dev/null || printf '%s' "$fw_python")"
-        [[ "$fw_python" == "$fw_dir"/* ]] && MLX_WRAPPED_INTERP="$fw_python"
+        if [[ "$fw_python" == "$fw_dir"/* ]]; then
+          MLX_WRAPPED_INTERP="$fw_python"
+        fi
       fi
     fi
   fi
@@ -471,10 +473,10 @@ cmd_llama() {
   [[ $# -gt 0 ]] || want_help=1
   while [[ $# -gt 0 ]]; do
     case "$1" in
-    # -hf/-hfr/--hf-repo are llama-server's own HF flags. The sandbox
-    # denies network, so the server must never see them: consume them and
+    # -m/-hf/-hfr/--hf-repo are llama-server's own model/HF flags. The sandbox
+    # denies network, so the server must never see -hf*: consume them and
     # resolve the spec host-side, like --model.
-    --model | -hf | -hfr | --hf-repo)
+    -m | --model | -hf | -hfr | --hf-repo)
       need_arg "$@"
       MODEL="$2"
       shift 2
@@ -758,8 +760,9 @@ cmd_bench() {
 
 # Use the same target inspection as Splash's offline launcher.
 splash_draft() {
-  "${profile[@]}" -D MODEL_DIR="$model_dir" -D DRAFT_DIR=/dev/null -D MMPROJ=/dev/null \
-    -f "$PROFILES_DIR/run.sb" "$python" -I -B - "$root" "$target" <<'PYTHON'
+  (cd "$CACHE_DIR" &&
+    "${profile[@]}" -D MODEL_DIR="$model_dir" -D DRAFT_DIR=/dev/null -D MMPROJ=/dev/null \
+      -f "$PROFILES_DIR/run.sb" "$python" -I -B - "$root" "$target") <<'PYTHON'
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -850,8 +853,9 @@ cmd_splash() {
   local -a args=(serve --help)
   if [[ -z "$want_help" ]]; then
     # Check the Mac before a large download. The launcher checks again at startup.
-    "${profile[@]}" -D MODEL_DIR=/dev/null -D DRAFT_DIR=/dev/null -D MMPROJ=/dev/null \
-      -f "$PROFILES_DIR/run.sb" "$root/engine/splash" device-check
+    (cd "$CACHE_DIR" &&
+      "${profile[@]}" -D MODEL_DIR=/dev/null -D DRAFT_DIR=/dev/null -D MMPROJ=/dev/null \
+        -f "$PROFILES_DIR/run.sb" "$root/engine/splash" device-check)
     if [[ ! -d "$MODEL" && ( -f "$MODEL" || "$MODEL" == *:* || "${MODEL,,}" == *-gguf ) ]]; then
       target="$(resolve_model "$MODEL")"
       target="$(realpath "$target")"
@@ -884,6 +888,7 @@ cmd_splash() {
       --draft-model "$draft_dir" --host "$host" --port "$PORT"
       --served-model-name "$alias" --announce-served-name)
     if [[ "$ane" == --enable-ane ]]; then
+      mkdir -p "$DARWIN_ANE_CACHE"
       profile+=(-D DARWIN_ANE_CACHE="$DARWIN_ANE_CACHE")
     else
       args+=(--disable-ane)
@@ -1012,6 +1017,16 @@ cmd_python_server() {
   fi
   # Before the download: a bad --host should not cost a full repo fetch.
   select_net "$socket"
+  if [[ -z "$help_only" && -n "$socket" ]]; then
+    local _cand_lm="" _cand_vlm="" _sock_ok=0
+    _cand_lm="$(resolve_binary "${MLX_SERVER:-}" mlx_lm.server MLX_SERVER 2>/dev/null || true)"
+    _cand_vlm="$(resolve_binary "${MLX_VLM_SERVER:-}" mlx_vlm.server MLX_VLM_SERVER 2>/dev/null || true)"
+    if [[ -n "$_cand_lm" ]] && mlx_supports_socket "$_cand_lm" mlx_lm; then _sock_ok=1; fi
+    if [[ -n "$_cand_vlm" ]] && mlx_supports_socket "$_cand_vlm" mlx_vlm; then _sock_ok=1; fi
+    if (( !_sock_ok )) && [[ -n "$_cand_lm" || -n "$_cand_vlm" ]]; then
+      die "UNIX sockets (--socket / --host *.sock) require the Nix build of mlx-lm/mlx-vlm (use 'nix develop .#mlx-lm' or 'nix develop .#mlx-vlm')"
+    fi
+  fi
 
   local model_dir=/dev/null
   [[ -n "$help_only" ]] || model_dir="$(resolve_mlx_model "$MODEL")"

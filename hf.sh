@@ -30,6 +30,7 @@ split_lines() {
 
 # Absolute, physical (symlink-free) path of existing file $1.
 abspath() {
+  if realpath "$1" 2>/dev/null; then return; fi
   local dir
   dir="$(CDPATH='' cd -P -- "$(dirname -- "$1")" && pwd)" ||
     die "cannot resolve path: $1"
