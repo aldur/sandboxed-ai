@@ -440,6 +440,13 @@ resolve_stdio() {
 # die unless the option $1 is followed by a value.
 need_arg() { [[ $# -ge 2 ]] || die "$1 requires an argument"; }
 
+# Seatbelt requires a fixed TCP port. Check the range before model downloads.
+set_port() {
+  [[ "$1" =~ ^0*([0-9]{1,5})$ ]] || die "not a port number: $1"
+  PORT=$((10#${BASH_REMATCH[1]}))
+  (( PORT >= 1 && PORT <= 65535 )) || die "port must be between 1 and 65535: $1"
+}
+
 # Variables every sandboxed tool gets: where to find programs, and enough
 # terminal/locale context to render output. None carry credentials.
 readonly -a ENV_BASE=(PATH TERM TERM_PROGRAM COLORTERM LANG LC_ALL LC_CTYPE TZ NO_COLOR)
@@ -468,7 +475,7 @@ cmd_llama() {
   # everything else passes through.
   # MODEL/MMPROJ are intentionally global: the flags override the env vars.
   local -a extra_args=()
-  local socket="" want_help="" host_arg="" tcp_host="" port_arg=""
+  local socket="" want_help="" host_arg="" tcp_host=""
   local draft_spec="" template_spec=""
   [[ $# -gt 0 ]] || want_help=1
   while [[ $# -gt 0 ]]; do
@@ -526,19 +533,14 @@ cmd_llama() {
       fi
       ;;
     --port | --port=*)
-      # Consumed rather than passed through: the sandbox grant has to name
-      # the same port the server binds.
-      port_arg="${1#--port}"
-      port_arg="${port_arg#=}"
-      if [[ -n "$port_arg" ]]; then
+      if [[ "$1" == --port=* ]]; then
+        set_port "${1#--port=}"
         shift
       else
         need_arg "$@"
-        port_arg="$2"
+        set_port "$2"
         shift 2
       fi
-      [[ "$port_arg" =~ ^[0-9]+$ ]] || die "not a port number: $port_arg"
-      PORT="$port_arg"
       ;;
     -h | --help)
       want_help=1
@@ -880,7 +882,7 @@ cmd_splash() {
     if [[ -z "$draft" ]]; then
       draft="$(splash_draft)"
       # Only accept a repository ID from the sandbox.
-      valid_hf_repo "$draft" && safe_rel_path "$draft" && [[ ! -d "$draft" ]] ||
+      valid_hf_repo "$draft" && [[ ! -d "$draft" ]] ||
         die "invalid Splash draft repository. Use --draft-model."
     fi
     draft_dir="$(resolve_mlx_model "$draft")"
@@ -917,7 +919,7 @@ cmd_python_server() {
   # Resolve the shared MLX and Splash listener options before downloads.
   # MODEL is intentionally global: the flag overrides the env var.
   local -a extra_args=()
-  local socket="" want_help="" host_arg="" tcp_host="" port_arg="" draft="" ane=""
+  local socket="" want_help="" host_arg="" tcp_host="" draft="" ane=""
   if [[ "$cmd" == splash && "${1:-}" == serve ]]; then shift; fi
   [[ $# -gt 0 || -n "${MODEL:-}" ]] || want_help=1
   while [[ $# -gt 0 ]]; do
@@ -972,18 +974,14 @@ cmd_python_server() {
       fi
       ;;
     *:--port | *:--port=*)
-      # Consumed rather than passed through, as in cmd_llama.
-      port_arg="${1#--port}"
-      port_arg="${port_arg#=}"
-      if [[ -n "$port_arg" ]]; then
+      if [[ "$1" == --port=* ]]; then
+        set_port "${1#--port=}"
         shift
       else
         need_arg "$@"
-        port_arg="$2"
+        set_port "$2"
         shift 2
       fi
-      [[ "$port_arg" =~ ^[0-9]+$ ]] || die "not a port number: $port_arg"
-      PORT="$port_arg"
       ;;
     *:-h | *:--help)
       # Recorded, not consumed: with a model this passes through to the
@@ -1021,9 +1019,11 @@ cmd_python_server() {
     local _cand_lm="" _cand_vlm="" _sock_ok=0
     _cand_lm="$(resolve_binary "${MLX_SERVER:-}" mlx_lm.server MLX_SERVER 2>/dev/null)" || _cand_lm=""
     _cand_vlm="$(resolve_binary "${MLX_VLM_SERVER:-}" mlx_vlm.server MLX_VLM_SERVER 2>/dev/null)" || _cand_vlm=""
+    [[ -n "$_cand_lm" || -n "$_cand_vlm" ]] ||
+      die "found neither mlx_lm.server nor mlx_vlm.server (use 'nix develop .#mlx-lm' or 'nix develop .#mlx-vlm')"
     if [[ -n "$_cand_lm" ]] && mlx_supports_socket "$_cand_lm" mlx_lm; then _sock_ok=1; fi
     if [[ -n "$_cand_vlm" ]] && mlx_supports_socket "$_cand_vlm" mlx_vlm; then _sock_ok=1; fi
-    if (( !_sock_ok )) && [[ -n "$_cand_lm" || -n "$_cand_vlm" ]]; then
+    if (( !_sock_ok )); then
       die "UNIX sockets (--socket / --host *.sock) require the Nix build of mlx-lm/mlx-vlm (use 'nix develop .#mlx-lm' or 'nix develop .#mlx-vlm')"
     fi
   fi

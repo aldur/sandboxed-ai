@@ -52,20 +52,16 @@ hf_listing() {
 # every spec becomes part of a local path ("$MODELS_DIR/$repo/$file"), and
 # the HF URL normalizes ".." away at the host root, so a spec like
 # ../../org/repo would still fetch while writing outside the models dir.
-valid_hf_repo() { [[ "$1" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; }
+valid_hf_repo() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] && safe_rel_path "$1"
+}
 
-# A relative path safe to append to a directory: non-empty, not absolute,
-# and free of ".." or empty components. Applied to filenames from the
-# caller *and* from HF's listing — the listing is remote input too.
+# Check the first and last components with the same rules as the others.
+# Listings use a newline between filenames.
 safe_rel_path() {
-  [[ -n "$1" && "$1" != /* ]] || return 1
-  local -a parts
-  local part
-  IFS='/' read -ra parts <<<"$1"
-  for part in "${parts[@]}"; do
-    [[ -n "$part" && "$part" != ".." ]] || return 1
-  done
-  return 0
+  case "/$1/" in
+  *//* | */./* | */../* | *$'\n'*) return 1 ;;
+  esac
 }
 
 # Hex SHA digest of stdin, $1 bits wide. This digest gates everything a

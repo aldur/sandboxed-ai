@@ -2,15 +2,39 @@
 # Portable unit checks for sandbox.sh helpers (runs on Linux and macOS).
 set -euo pipefail
 ROOT="$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd)"
-work="$(mktemp -d "${TMPDIR:-/tmp}/sandboxed-ai-unit.XXXXXX")"
+# The kernel splits the interpreter path at whitespace in the test shebangs.
+tmp=${TMPDIR:-/tmp}
+[[ "$tmp" != *[[:space:]]* ]] || tmp=/tmp
+work="$(mktemp -d "$tmp/sandboxed-ai-unit.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 # shellcheck source=sandbox.sh
 . "$ROOT/sandbox.sh"
 
 assert_eq() {
-  local want="$1" got="$2" label="$3"
-  [[ "$want" == "$got" ]] || die "$label: expected '$want', got '$got'"
+  local expected="$1" got="$2" label="$3"
+  [[ "$expected" == "$got" ]] || die "$label: expected '$expected', got '$got'"
 }
+
+# ── TCP ports ────────────────────────────────────────────
+for port in 1 08 65535; do
+  set_port "$port"
+  assert_eq "$((10#$port))" "$PORT" "TCP port"
+done
+for port in '' 0 -1 65536 18446744073709551617 8x; do
+  if (set_port "$port") 2>/dev/null; then
+    die "accepted invalid port: $port"
+  fi
+done
+
+# ── Download paths ───────────────────────────────────────
+valid_hf_repo 'org-name/model.v2' || die 'valid repo rejected'
+safe_rel_path 'quant/model file.gguf' || die 'valid filename rejected'
+for repo in ../model org/.. ./model org/.; do
+  ! valid_hf_repo "$repo" || die "accepted invalid repo: $repo"
+done
+for file in ../file a/../file ./file a/./file a//file a/ /file $'a\nb'; do
+  ! safe_rel_path "$file" || die "accepted invalid filename: $file"
+done
 
 # ── pkg_store_for ─────────────────────────────────────────
 assert_eq "/nix" "$(pkg_store_for /nix/store/abc-llama/bin/llama-server)" "pkg_store_for nix"
@@ -113,10 +137,19 @@ out="$(resolve_hf_file "$gguf_dir" '\.jinja' 'chat template' 2>&1)" && die "reso
 
 # ── mlx-server --socket fails before download on stock mlx-lm ──
 chmod +x "$stock_mlx/bin/mlx_lm.server"
-# Run a separate shell. A function in an AND list does not honor errexit.
-out="$(XDG_STATE_HOME="$work/state" MLX_SERVER="$stock_mlx/bin/mlx_lm.server" \
-  MLX_VLM_SERVER="$work/missing" "$BASH" "$ROOT/sandbox.sh" \
-  mlx-server --socket --model org/repo 2>&1)" &&
+# Source the helpers without the macOS entry point. A separate shell keeps errexit active.
+check_mlx_socket() {
+  MLX_SERVER="$1" MLX_VLM_SERVER="$work/missing" "$BASH" -c '
+    source "$1/sandbox.sh"
+    cmd=mlx-server
+    select_net() { :; }
+    resolve_mlx_model() { die "should not download before socket check"; }
+    cmd_python_server --socket --model org/repo
+  ' bash "$ROOT" 2>&1
+}
+out="$(check_mlx_socket "$work/missing")" && die "mlx-server --socket succeeded without a server"
+[[ "$out" == *"neither mlx_lm.server nor mlx_vlm.server"* ]] || die "unexpected missing server error: $out"
+out="$(check_mlx_socket "$stock_mlx/bin/mlx_lm.server")" &&
   die "mlx-server --socket unexpectedly succeeded with stock mlx-lm"
 [[ "$out" == *"require the Nix build of mlx-lm"* ]] ||
   die "unexpected mlx-server --socket error: $out"

@@ -25,7 +25,9 @@ jobs:
 
       - name: Run shell syntax and unit checks
         run: |
-          bash -n sandbox.sh hf.sh logging.sh tests/e2e.sh tests/splash-sandbox.sh tests/state.sh tests/unit.sh
+          for script in ./*.sh tests/*.sh; do
+            bash -n "$script"
+          done
           bash tests/state.sh
           bash tests/unit.sh
 

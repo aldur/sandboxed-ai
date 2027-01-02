@@ -29,12 +29,11 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/sandboxed-ai"
 TEST_GGUF_MODEL="${TEST_GGUF_MODEL:-bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M}"
 TEST_MLX_MODEL="${TEST_MLX_MODEL:-mlx-community/SmolLM-135M-Instruct-4bit}"
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/sandboxed-ai-e2e.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/sandboxed-ai-e2e.XXXXXX")" || exit 1
 # Socket paths must be under the real home: seatbelt matches
 # resolved paths and /tmp is a symlink into /private/tmp, which the
 # profiles' verbatim path params would not match.
-SCRATCH="$HOME/.sandboxed-ai-e2e.$$"
-mkdir -p "$SCRATCH"
+SCRATCH="$(mktemp -d "$HOME/.sandboxed-ai-e2e.XXXXXX")" || exit 1
 
 PASS=0 FAIL=0 SKIP=0
 ok() { printf 'ok   - %s\n' "$1"; PASS=$((PASS + 1)); }
@@ -675,19 +674,24 @@ else
 fi
 
 # ── Download integrity ────────────────────────────────────
-# Downloads are verified against the digests HF publishes (SHA-256 for LFS
-# weights, git blob SHA-1 for the small files). Tamper with a cached file
-# — config.json, whose contents decide which server binary gets exec'd —
-# and re-resolving must notice and replace it. Cheap: 803 bytes.
-MLX_CFG="$STATE_DIR/models/$TEST_MLX_MODEL/config.json"
-if [[ -f "$MLX_CFG" && -n "$MLX_SERVER" ]]; then
-  cfg_before="$(shasum -a 256 "$MLX_CFG" | cut -d' ' -f1)"
-  printf '{"tampered":true}' >"$MLX_CFG"
-  # Drop the completion marker and the sidecar, i.e. force a real re-check.
-  rm -f "${MLX_CFG%/*}/.download-complete" "${MLX_CFG%/*}/.config.json.digest"
-  "$SANDBOX" mlx-server --model "$TEST_MLX_MODEL" --help >"$WORK/integrity.log" 2>&1 || true
-  cfg_after="$(shasum -a 256 "$MLX_CFG" | cut -d' ' -f1)"
-  if [[ "$cfg_before" == "$cfg_after" ]]; then
+# Never modify the user's cache. A failed download must leave it usable.
+MLX_CACHE="${SANDBOXED_AI_MODELS:-$STATE_DIR/models}/$TEST_MLX_MODEL"
+check_integrity() (
+  export SANDBOXED_AI_MODELS="$WORK/models"
+  mkdir -p "$SANDBOXED_AI_MODELS" || exit 1
+  # shellcheck source=sandbox.sh
+  source "$SANDBOX"
+  valid_hf_repo "$TEST_MLX_MODEL" || exit 1
+  copy="$MODELS_DIR/$TEST_MLX_MODEL"
+  mkdir -p "${copy%/*}" || exit 1
+  /bin/cp -cRL "$MLX_CACHE" "$copy" || exit 1
+  rm -f "$copy/.download-complete" "$copy/.config.json.digest" || exit 1
+  printf '{"tampered":true}' >"$copy/config.json" || exit 1
+  "$SANDBOX" mlx-server --model "$TEST_MLX_MODEL" --help || exit 1
+  cmp "$MLX_CACHE/config.json" "$copy/config.json"
+)
+if [[ -f "$MLX_CACHE/config.json" && -n "$MLX_SERVER" ]]; then
+  if check_integrity >"$WORK/integrity.log" 2>&1; then
     ok "integrity: a tampered cached file is detected and replaced"
   else
     fail "integrity: a tampered cached file is detected and replaced" "$WORK/integrity.log"
